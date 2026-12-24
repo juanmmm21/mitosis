@@ -2,6 +2,7 @@
 
 mod error;
 mod memory;
+pub mod random;
 mod state;
 pub mod sys;
 mod vcpu;
