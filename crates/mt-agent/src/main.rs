@@ -10,6 +10,7 @@ mod system;
 
 use rustix::process::{WaitOptions, wait};
 use rustix::system::{RebootCommand, reboot};
+use rustix::termios::tcdrain;
 use std::convert::Infallible;
 use std::error::Error;
 use std::process::{Command, ExitCode};
@@ -27,6 +28,7 @@ fn main() -> ExitCode {
     // Si `init` acaba, el kernel entra en pánico: es la forma de que el fallo se vea fuera.
     let Err(error) = result;
     eprintln!("mitosis: agent failed: {error}");
+    drain_console();
     ExitCode::FAILURE
 }
 
@@ -42,6 +44,7 @@ fn init() -> Result<Infallible, Box<dyn Error>> {
 
     if !server::has_channel() {
         // Nadie puede pedir nada: la máquina solo se arrancó para ver que arranca.
+        drain_console();
         reboot(RebootCommand::Restart)?;
         return Err("the kernel ignored the reboot request".into());
     }
@@ -53,4 +56,10 @@ fn init() -> Result<Infallible, Box<dyn Error>> {
             return Err(format!("the serving process ended: {status:?}").into());
         }
     }
+}
+
+/// La consola va por interrupciones: sin esperar, el reinicio se come lo último que se escribió.
+fn drain_console() {
+    // Si no es un terminal no hay nada que esperar.
+    let _ = tcdrain(std::io::stdout());
 }
