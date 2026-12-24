@@ -79,9 +79,20 @@ El camino 3.
 ## Lo que un clon no puede compartir
 
 Dos clones despiertan con el mismo generador aleatorio, el mismo reloj y las mismas conexiones.
-Antes de darle trabajo a un clon, el agente invitado mezcla entropía nueva y fuerza la resiembra del
-kernel, pone la hora y recibe su identidad. El supervisor no lo da por listo hasta que lo confirma.
-Los programas que ya estaban en marcha con su propio generador sembrado no se arreglan así: **una
+Antes de darle trabajo a un clon, el supervisor le manda 64 bytes de azar y la hora. El agente mezcla
+el azar y fuerza la resiembra del kernel, pone la hora y se da una identidad nueva. El supervisor no da
+el clon por listo hasta que lo confirma, con un tope de tiempo para la respuesta entera.
+
+- **Sin la resiembra el riesgo es real**: en la prueba, tres clones de la misma plantilla sacaban de
+  `/dev/urandom` los mismos bytes.
+- **La identidad** es el nombre de equipo, `/etc/machine-id` y el `boot_id` del kernel. Sale del azar ya
+  renovado, así que el supervisor no la elige. Los dos identificadores son ficheros de `/run` montados
+  encima de los de verdad: el kernel no deja cambiar el `boot_id`, y así un clon no escribe en su disco
+  solo por nacer. Quien monte otro `/proc` dentro (un contenedor) verá el `boot_id` de la plantilla.
+- **La hora salta** hacia delante de golpe; el reloj monótono no, así que los temporizadores siguen bien.
+- **Una máquina sin agente no se clona** desde el supervisor: nadie podría separar sus clones.
+
+Lo que ya estaba en marcha en la plantilla corre unos instantes antes de todo esto. Los programas que ya estaban en marcha con su propio generador sembrado no se arreglan así: **una
 plantilla no debe llevar dentro procesos con claves ni sesiones abiertas**.
 
 ## Comprobado antes de decidir
