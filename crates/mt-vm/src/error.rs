@@ -1,0 +1,27 @@
+use crate::dump::RegisterDump;
+use std::io;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Kvm(#[from] mt_kvm::Error),
+    #[error("kernel image is not a usable x86_64 vmlinux: {0}")]
+    Kernel(&'static str),
+    #[error("guest memory of {size:#x} bytes does not work: {reason}")]
+    Memory { size: u64, reason: &'static str },
+    #[error("kernel command line does not fit in {0} bytes or contains a NUL")]
+    CommandLine(usize),
+    #[error("a file of {0} bytes does not fit in an initramfs")]
+    InitramfsFile(usize),
+    #[error("writing the guest console failed: {0}")]
+    Console(#[source] io::Error),
+    #[error("the vCPU stopped: {reason}\n{registers}")]
+    Crashed {
+        reason: String,
+        registers: Box<RegisterDump>,
+    },
+    #[error("the vCPU stopped: {reason} (the processor discarded the registers)")]
+    CrashedWithoutTrace { reason: String },
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
