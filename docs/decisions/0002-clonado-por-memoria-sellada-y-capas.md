@@ -36,6 +36,23 @@ El camino 3.
 - Un **supervisor** guarda los descriptores de las plantillas y se los pasa a cada proceso por un
   socket Unix. Una plantilla vive mientras viva el supervisor; guardarla en disco no entra en v1.
 
+## El supervisor y los procesos
+
+- **Cada máquina, también la primera, corre en un proceso propio**: el mismo ejecutable con una orden
+  interna. Recibe ya abierto todo lo que usa, salvo `/dev/kvm`, y arranca sin las variables de entorno
+  del supervisor, donde puede haber claves.
+- Hablan por un socket Unix heredado como entrada estándar: así no hace falta `unsafe` para pasarlo ni
+  hay un socket con nombre al que se conecte otro. Un mensaje lleva la longitud, los descriptores y el
+  contenido en `postcard`.
+- **Lo que manda el proceso de una máquina no es de fiar**: el invitado podría haberlo tomado. Hay tope
+  de tamaño y de tiempo; la memoria solo se acepta con todos los sellos y las capas, abiertas solo para
+  leer; los registros de los dispositivos se validan como si los escribiera el invitado.
+- **El proceso muere antes de que su plantilla se use**, para que no quede quien tenga abierta la capa
+  para escribir. Hasta la Fase 4, uno tomado por el invitado aún podría reabrir por `/proc` una capa
+  que comparte: eso lo cierra Landlock.
+- Si muere el supervisor, el socket se corta y cada proceso acaba con su máquina.
+- En un mensaje caben 253 descriptores, así que una plantilla no pasa de unas 250 capas de disco.
+
 ## El estado de la CPU
 
 - Se guarda todo lo que KVM expone: registros, estado vectorial, MSR, LAPIC, controladores de
