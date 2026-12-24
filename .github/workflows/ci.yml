@@ -47,4 +47,9 @@ jobs:
           key: vmlinux-${{ hashFiles('guest/kernel/**') }}
       # El runner trae KVM, pero solo para root.
       - run: sudo chmod 666 /dev/kvm
+      # Los topes de cada familia los pone el systemd del usuario, que aquí no arranca solo.
+      - run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$UID" >> "$GITHUB_ENV"
+          timeout 30 sh -c "until [ -S /run/user/$UID/systemd/private ]; do sleep 0.2; done"
       - run: JOBS=$(nproc) scripts/kvm-test.sh
