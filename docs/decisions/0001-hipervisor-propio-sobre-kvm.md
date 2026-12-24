@@ -19,6 +19,11 @@ envolver uno de ellos. A la vez, tiene que servir de jaula en un PC de escritori
   no se da por bueno sin probarlo. LAPIC, IOAPIC, PIT y reloj son los del kernel (`irqchip` de KVM).
 - **Arranque directo de un `vmlinux`** por el protocolo de 64 bits de Linux: sin BIOS, sin cargador,
   sin PCI y sin ACPI. Los dispositivos virtio-mmio se anuncian en la línea de órdenes del kernel.
+- **Los controladores de interrupciones se anuncian con una tabla MP**, y Linux usa el IOAPIC y el
+  temporizador del LAPIC. Sin ella se quedaba con el PIC, y por ahí KVM (visto en Linux 7.0, AMD) a
+  veces deja de entregar: cuando al anfitrión le falta CPU, la interrupción queda pendiente, KVM da
+  la vCPU por despierta y el invitado gira para siempre. Escribir los registros de la vCPU lo
+  desatasca; interrumpirla sin más, no.
 - **Kernel invitado propio**: última LTS, con configuración mínima y sin módulos, compilado por un
   script con la versión y el SHA-256 fijados.
 - **Una máquina, un proceso; un hilo por vCPU.** Código síncrono, sin `tokio`: el camino caliente

@@ -48,6 +48,17 @@ El camino 3.
 - Al invitado se le oculta la virtualización (SVM y VMX): el estado de una máquina anidada no se
   guarda, y su clon despertaría roto.
 
+## El estado de los dispositivos
+
+- **Antes de guardar se atiende lo que el invitado ya había pedido.** Las interrupciones que salgan
+  de ahí se lanzan antes de guardar los controladores, y así viajan con ellos.
+- De cada dispositivo se guardan los registros y la posición en sus colas; los anillos ya están en la
+  memoria. Al restaurar se comprueba todo como si lo mandase el invitado.
+- **Las conexiones con el agente no sobreviven**: su otro extremo es un socket de un proceso que ya no
+  estará. El invitado recibe el aviso de virtio (`TRANSPORT_RESET`), corta las suyas y el agente mata
+  lo que colgase de ellas. No se abre ninguna nueva hasta que conste que leyó el aviso, porque va por
+  otra cola y la cortaría también.
+
 ## Lo que un clon no puede compartir
 
 Dos clones despiertan con el mismo generador aleatorio, el mismo reloj y las mismas conexiones.
