@@ -369,24 +369,33 @@ fn try_shell(connector: &Connector, script: &str) -> Result<String, ClientError>
     Ok(text)
 }
 
-/// El canal de la máquina, que cambia cada vez que se congela.
+/// El canal de la máquina, que cambia cada vez que se congela, y cuándo contestó por última vez.
 #[derive(Clone)]
-struct Line(Arc<Mutex<Connector>>);
+struct Line {
+    connector: Arc<Mutex<Connector>>,
+    answered: Arc<Mutex<Instant>>,
+}
 
 impl Line {
     fn new(connector: Connector) -> Self {
-        Self(Arc::new(Mutex::new(connector)))
+        Self {
+            connector: Arc::new(Mutex::new(connector)),
+            answered: Arc::new(Mutex::new(Instant::now())),
+        }
     }
 
     fn current(&self) -> Connector {
-        self.0.lock().unwrap().clone()
+        self.connector.lock().unwrap().clone()
     }
 
     /// Ejecuta una orden de shell, repitiéndola entera cada vez que la congelación la corta.
     fn shell(&self, script: &str) -> String {
         loop {
             match try_shell(&self.current(), script) {
-                Ok(text) => return text,
+                Ok(text) => {
+                    *self.answered.lock().unwrap() = Instant::now();
+                    return text;
+                }
                 Err(ClientError::Refused(reason)) => panic!("{reason}"),
                 Err(_) => thread::sleep(Duration::from_millis(1)),
             }
@@ -396,7 +405,7 @@ impl Line {
     fn freeze_and_resume(&self, machine: Machine<Console>) -> Machine<Console> {
         let template = machine.freeze().unwrap();
         let (machine, connector) = clone_of(&template);
-        *self.0.lock().unwrap() = connector;
+        *self.connector.lock().unwrap() = connector;
         machine
     }
 }
@@ -409,11 +418,17 @@ fn freeze_during<T: Send + 'static>(
     slice: Duration,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> (T, u32) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // Un equipo muy cargado va lento y no por eso está colgado: lo que delata un cuelgue es el silencio.
+    const SILENCE: Duration = Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let work = thread::spawn(work);
     let mut times = 0;
     while !work.is_finished() {
-        assert!(Instant::now() < deadline, "the guest stopped answering");
+        let silence = line.answered.lock().unwrap().elapsed();
+        assert!(
+            silence < SILENCE && Instant::now() < deadline,
+            "not done after {times} freezes; last answer {silence:?} ago"
+        );
         let outcome = run_for(&mut machine, slice);
         assert_eq!(outcome.unwrap(), Outcome::Interrupted);
         machine = line.freeze_and_resume(machine);
