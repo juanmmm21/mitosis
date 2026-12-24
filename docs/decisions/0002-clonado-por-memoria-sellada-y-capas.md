@@ -36,6 +36,18 @@ El camino 3.
 - Un **supervisor** guarda los descriptores de las plantillas y se los pasa a cada proceso por un
   socket Unix. Una plantilla vive mientras viva el supervisor; guardarla en disco no entra en v1.
 
+## El estado de la CPU
+
+- Se guarda todo lo que KVM expone: registros, estado vectorial, MSR, LAPIC, controladores de
+  interrupciones, PIT y reloj. **Solo vale en el mismo equipo**; mover plantillas entre equipos no
+  entra.
+- **El tiempo se para para el invitado**: el TSC y el reloj de KVM siguen donde estaban, así ningún
+  temporizador vence de golpe al despertar. La hora de verdad la pone el agente.
+- Se guarda desde el origen de cada interrupción hacia su destino. Un temporizador que salte a mitad
+  puede llegar dos veces, nunca perderse.
+- Al invitado se le oculta la virtualización (SVM y VMX): el estado de una máquina anidada no se
+  guarda, y su clon despertaría roto.
+
 ## Lo que un clon no puede compartir
 
 Dos clones despiertan con el mismo generador aleatorio, el mismo reloj y las mismas conexiones.
