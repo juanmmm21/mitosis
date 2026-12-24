@@ -1,0 +1,33 @@
+# Compilación de Cargo
+/target/
+/dist/
+**/*.rs.bk
+*.pdb
+
+# Kernels, imágenes de disco y capas: se generan con scripts, nunca van en git
+/images/
+*.ext4
+*.img
+*.layer
+vmlinux*
+
+# Configuración local
+config.local.toml
+
+# Configuración de editor / SO
+.vscode/
+.idea/
+.DS_Store
+
+# Variables de entorno y secretos
+.env
+.env.*
+!.env.example
+
+# Archivos de contexto para el asistente de IA (nunca se suben al repo)
+AGENTS.md
+CLAUDE.md
+START_HERE.md
+
+# Notas internas de handoff (nunca en git)
+PROGRESS.md
