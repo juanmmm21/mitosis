@@ -54,6 +54,30 @@ leer, crear y reabrir ficheros, conectarse y mandar señales.
 para que no se hereden, pero otro programa puede no hacerlo. El consumo de memoria y CPU lo limita el
 cgroup (ADR 0004).
 
+## La red cerrada
+
+Toda máquina que crea el supervisor lleva tarjeta. Al otro lado del cable solo está la puerta de enlace,
+que es código nuestro dentro del proceso de la máquina:
+
+- **Todas usan la misma dirección** (10.0.2.2, con puerta de enlace en 10.0.2.1) y la misma MAC. Ninguna ve a
+  otra, así que un clon no tiene que cambiar nada. La red es un /30: sin más vecinos, todo pasa por la
+  puerta de enlace.
+- **Rechaza en vez de callar.** Callando, cada conexión de dentro esperaría minutos. TCP recibe un corte (RST)
+  y lo demás, «prohibido por el administrador» por ICMP. A TCP no le vale ese aviso: llega mientras el
+  programa sigue dentro de `connect`, Linux solo lo apunta y cada intento tarda un segundo en fallar.
+- **La configura el agente** por netlink, porque una imagen puede no traer `ip`.
+- **No se ofrece nada opcional de virtio-net**, ni sumas de comprobación delegadas ni tramas gigantes: menos
+  que validar. Una trama demasiado grande se pierde, sin parar la máquina, porque basta con que dentro
+  suban la MTU.
+- Las respuestas que el invitado no recoge tienen tope, y las que no caben se pierden. Al congelar no se
+  guarda ninguna.
+
+No hay IPv6: el kernel del invitado no lo trae.
+
+En el PC de desarrollo, dos tandas de `scripts/bench.sh` sin tarjeta y dos con ella, intercaladas (15
+arranques y 60 clones cada una, medianas): clon listo, 3,6 y 3,7 ms sin ella y 3,5 y 3,5 con ella; primera
+orden contestada, de 5,3 a 5,6 ms; arrancar, de 37,9 y 38,1 a 38,7 y 38,4.
+
 ## Elegir ganador
 
 1. Se prepara una plantilla con el repo, las dependencias y la compilación en caliente.
