@@ -12,10 +12,12 @@ publish.workspace = true
 [dependencies]
 mt-kvm.workspace = true
 mt-devices.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 mt-protocol.workspace = true
+postcard.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 

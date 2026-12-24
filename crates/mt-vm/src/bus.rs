@@ -127,17 +127,22 @@ impl Bus {
     }
 
     /// Los dispositivos en su orden, y la memoria.
-    pub fn freeze(self) -> (Vec<FrozenDevice>, Ram) {
+    pub fn freeze(self) -> Result<(Vec<FrozenDevice>, Ram)> {
         let devices = self.devices.into_iter().map(|device| match device {
             Device::Disk(disk) => {
-                FrozenDevice::Disk(disk.save(), disk.into_device().into_disk().freeze())
+                let registers = disk.save();
+                let image = disk.into_device().into_disk().freeze();
+                Ok(FrozenDevice::Disk(registers, image.map_err(Error::Layer)?))
             }
             Device::Channel(channel) => {
                 let channel = lock(&channel);
-                FrozenDevice::Channel(channel.save(), channel.device().save())
+                Ok(FrozenDevice::Channel(
+                    channel.save(),
+                    channel.device().save(),
+                ))
             }
         });
-        (devices.collect(), self.ram)
+        Ok((devices.collect::<Result<_>>()?, self.ram))
     }
 
     /// Lo que hay que añadir a la línea de órdenes para que Linux encuentre los dispositivos.

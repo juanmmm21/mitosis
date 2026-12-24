@@ -2,9 +2,10 @@ use crate::boot;
 use crate::bus::{Bus, Device, FrozenDevice, Ram, lock};
 use crate::dump::RegisterDump;
 use crate::error::{Error, Result};
+use crate::template::Template;
 use mt_devices::virtio::{Mmio, QueueError};
-use mt_devices::{Block, Overlay, Serial, SerialState, Vsock, Waker};
-use mt_kvm::{Exit, GuestMemory, Kicker, Kvm, SealedMemory, Vcpu, Vm, VmState};
+use mt_devices::{Block, Overlay, Serial, Vsock, Waker};
+use mt_kvm::{Exit, GuestMemory, Kicker, Kvm, Vcpu, Vm};
 use std::fs::File;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -80,15 +81,6 @@ pub struct Machine<W> {
     channel: Option<Channel>,
 }
 
-/// Una máquina congelada de la que se sacan clones. No cambia nunca: ni su memoria ni su disco.
-#[derive(Clone, Debug)]
-pub struct Template {
-    memory: SealedMemory,
-    vm: VmState,
-    serial: SerialState,
-    devices: Vec<FrozenDevice>,
-}
-
 /// Lo que un clon no comparte con nadie. Lleva justo lo que tuviera la máquina original.
 #[derive(Debug, Default)]
 pub struct Fresh {
@@ -126,12 +118,7 @@ impl<W: Write> Machine<W> {
         load: impl FnOnce(&mut Vcpu, &GuestMemory, &Bus) -> Result<()>,
     ) -> Result<Self> {
         let size = config.memory;
-        if size <= boot::HIGH_MEMORY || size > boot::MAX_MEMORY {
-            return Err(Error::Memory {
-                size,
-                reason: "it must be between 1 MiB and 3 GiB",
-            });
-        }
+        boot::check_memory(size)?;
         let memory = Arc::new(GuestMemory::new(size)?);
         let kvm = Kvm::open()?;
         let (vm, mut vcpu) = create(&kvm, &memory)?;
@@ -170,7 +157,7 @@ impl<W: Write> Machine<W> {
             vm.pulse_irq(line)?;
         }
         let state = vm.save(&vcpu)?;
-        let (devices, ram) = bus.freeze();
+        let (devices, ram) = bus.freeze()?;
         // Todos tienen la memoria a mano, y para sellarla no puede quedar nadie.
         drop((vcpu, vm, channel));
         let memory = Arc::into_inner(ram.0).ok_or(Error::MemoryInUse)?;
@@ -205,7 +192,9 @@ impl<W: Write> Machine<W> {
                 }
                 FrozenDevice::Channel(registers, state) => {
                     let vsock = vsock.take().ok_or(Error::PartMismatch(CHANNEL))?;
-                    let vsock = Mmio::restore(vsock.resume(state), registers, &memory)
+                    let vsock = vsock
+                        .resume(state)
+                        .and_then(|vsock| Mmio::restore(vsock, registers, &memory))
                         .map_err(in_device("vsock"))?;
                     channel = Some(Channel::attach(&mut bus, vsock)?);
                 }

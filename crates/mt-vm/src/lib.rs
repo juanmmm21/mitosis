@@ -8,10 +8,12 @@ mod error;
 mod initramfs;
 mod machine;
 mod mp_table;
+mod template;
 
 pub use dump::RegisterDump;
 pub use error::{Error, Result};
 pub use initramfs::Initramfs;
-pub use machine::{Config, Fresh, Machine, Outcome, Template};
+pub use machine::{Config, Fresh, Machine, Outcome};
 pub use mt_devices::{Connector, Image, Overlay, Vsock, VsockPorts};
 pub use mt_kvm::Kicker;
+pub use template::{Template, TemplateState};

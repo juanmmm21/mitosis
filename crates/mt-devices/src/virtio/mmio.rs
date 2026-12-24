@@ -1,5 +1,6 @@
 use super::{FEATURE_VERSION_1, Queue, QueueError};
 use crate::ram::GuestRam;
+use serde::{Deserialize, Serialize};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"virt");
 const VERSION: u32 = 2;
@@ -65,7 +66,7 @@ pub struct Mmio<D> {
 }
 
 /// Lo que el invitado ha dejado puesto en los registros y las colas, sin lo propio del dispositivo.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MmioState {
     queues: Vec<Queue>,
     device_features_select: u32,

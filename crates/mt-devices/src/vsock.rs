@@ -2,6 +2,7 @@ use crate::ram::GuestRam;
 use crate::virtio::{Queue, QueueError, VirtioDevice};
 use crate::waker::Waker;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -24,6 +25,8 @@ const BUFFER_SIZE: u32 = 256 << 10;
 const MAX_CONNECTIONS: usize = 64;
 /// Rechazos sin entregar a partir de los que se deja de atender al invitado, para que no crezcan.
 const MAX_RESETS: usize = 128;
+/// Los que admite un estado ajeno: los de arriba más los de las conexiones que cayeran a la vez.
+const MAX_SAVED_RESETS: usize = 2 * (MAX_RESETS + MAX_CONNECTIONS);
 /// Paquetes por vuelta, para no retener el dispositivo mientras la vCPU quiere tocarlo.
 const PACKETS_PER_ROUND: usize = 64;
 
@@ -39,7 +42,7 @@ const SHUTDOWN_RECEIVE: u32 = 1;
 const SHUTDOWN_SEND: u32 = 2;
 const EVENT_TRANSPORT_RESET: u32 = 0;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Header {
     source_cid: u64,
     target_cid: u64,
@@ -123,11 +126,17 @@ impl Connector {
     /// acaba, se cierra.
     pub fn connect(&self) -> io::Result<UnixStream> {
         let (ours, theirs) = UnixStream::pair()?;
+        self.hand_over(theirs)?;
+        Ok(ours)
+    }
+
+    /// Como [`Connector::connect`], con un socket que ya tiene a alguien al otro lado.
+    pub fn hand_over(&self, stream: UnixStream) -> io::Result<()> {
         self.streams
-            .send(theirs)
+            .send(stream)
             .map_err(|_| io::Error::from(io::ErrorKind::ConnectionRefused))?;
         self.waker.wake();
-        Ok(ours)
+        Ok(())
     }
 }
 
@@ -347,7 +356,7 @@ pub struct Vsock {
 
 /// Lo que tiene que saber otro [`Vsock`] para seguir hablando con el mismo invitado. Las conexiones
 /// no pasan: su otro extremo es de este proceso.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VsockState {
     guest_ready: bool,
     next_port: u32,
@@ -359,7 +368,7 @@ pub struct VsockState {
 ///
 /// Al leerlo cierra todas las que tenga abiertas. Va por su propia cola, sin orden respecto a los
 /// datos, así que no se abre ninguna nueva hasta que conste que lo ha leído: la cerraría también.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Warning {
     NotNeeded,
     Unsent,
@@ -440,15 +449,27 @@ impl Vsock {
     }
 
     /// Sigue donde lo dejó otro. Hay que llamarlo antes de ponerlo en marcha.
-    #[must_use]
-    pub fn resume(self, state: VsockState) -> Self {
-        Self {
+    ///
+    /// El estado puede venir de un proceso que haya tomado el invitado, así que solo se acepta lo que
+    /// este dispositivo pudo guardar.
+    pub fn resume(self, state: VsockState) -> Result<Self, QueueError> {
+        let only_resets = state
+            .resets
+            .iter()
+            .all(|header| header.op == OP_RESET && header.len == 0);
+        if !only_resets
+            || state.resets.len() > MAX_SAVED_RESETS
+            || state.next_port < FIRST_HOST_PORT
+        {
+            return Err(QueueError::ForeignState);
+        }
+        Ok(Self {
             guest_ready: state.guest_ready,
             next_port: state.next_port,
             resets: state.resets,
             warning: state.warning,
             ..self
-        }
+        })
     }
 
     #[must_use]
@@ -797,7 +818,7 @@ mod tests {
             self.interest = Interest::default();
             let state = self.device.save();
             let (device, connector) = Vsock::new(PORTS, None).unwrap();
-            self.device = device.resume(state);
+            self.device = device.resume(state).unwrap();
             self.connector = connector;
         }
 
@@ -1013,6 +1034,31 @@ mod tests {
         assert_eq!(packets[0].0.op, OP_REQUEST);
         assert_ne!(packets[0].0.source_port, port);
         assert!(!guest.read_event());
+    }
+
+    #[test]
+    fn state_this_device_could_not_have_saved_is_refused() {
+        let saved = || {
+            let mut guest = Guest::new();
+            guest.send(OP_DATA, 7777, 0, 0, b"");
+            let refusal = from_agent(OP_REQUEST, 7777, 0).refusal();
+            guest.device.resets.push_back(refusal);
+            guest.device.save()
+        };
+        let resume = |state| Vsock::new(PORTS, None).unwrap().0.resume(state).map(|_| ());
+        assert_eq!(resume(saved()), Ok(()));
+        let mut state = saved();
+        state.resets[0].len = u32::MAX;
+        assert_eq!(resume(state), Err(QueueError::ForeignState));
+        let mut state = saved();
+        state.resets[0].op = OP_DATA;
+        assert_eq!(resume(state), Err(QueueError::ForeignState));
+        let mut state = saved();
+        state.next_port = 0;
+        assert_eq!(resume(state), Err(QueueError::ForeignState));
+        let mut state = saved();
+        state.resets = vec![state.resets[0]; MAX_SAVED_RESETS + 1].into();
+        assert_eq!(resume(state), Err(QueueError::ForeignState));
     }
 
     #[test]

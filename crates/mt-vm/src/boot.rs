@@ -21,6 +21,16 @@ pub(crate) const HIGH_MEMORY: u64 = 0x10_0000;
 /// Tope de RAM: desde aquí hasta 4 GiB van los dispositivos y los controladores de interrupciones.
 pub(crate) const MAX_MEMORY: u64 = 3 << 30;
 
+pub(crate) fn check_memory(size: u64) -> Result<()> {
+    if size <= HIGH_MEMORY || size > MAX_MEMORY {
+        return Err(Error::Memory {
+            size,
+            reason: "it must be between 1 MiB and 3 GiB",
+        });
+    }
+    Ok(())
+}
+
 const PRESENT_WRITABLE: u64 = 0b11;
 const LARGE_PAGE: u64 = 1 << 7;
 const IDENTITY_GIB: u64 = 4;

@@ -8,6 +8,7 @@ use mt_vm::{
     VsockPorts,
 };
 use std::io::{self, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier, Mutex, mpsc};
@@ -540,6 +541,35 @@ fn a_template_takes_no_parts_it_did_not_have() {
     };
     let clone = Machine::from_template(&template, fresh, Console::default());
     assert!(matches!(clone, Err(Error::PartMismatch(_))));
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_template_from_another_process_needs_exactly_its_files() {
+    let code = [0xeb, 0xfe]; // jmp a sí mismo
+    let mut machine = Machine::bare(bare_config(), &code, Console::default()).unwrap();
+    let outcome = run_for(&mut machine, Duration::from_millis(20));
+    assert_eq!(outcome.unwrap(), Outcome::Interrupted);
+    let template = machine.freeze().unwrap();
+    let import = |change: &dyn Fn(&mut Vec<OwnedFd>)| {
+        let (state, files) = template.export();
+        let files = files.iter().map(|file| file.try_clone_to_owned().unwrap());
+        let mut files = files.collect();
+        change(&mut files);
+        Template::import(state, files)
+    };
+    let refused = import(&|files| files.clear());
+    assert!(matches!(refused, Err(Error::Template(_))));
+    let refused = import(&|files| files.push(tempfile::tempfile().unwrap().into()));
+    assert!(matches!(refused, Err(Error::Template(_))));
+    let refused = import(&|files| files[0] = tempfile::tempfile().unwrap().into());
+    assert!(matches!(refused, Err(Error::Kvm(_))));
+
+    let received = import(&|_| {}).unwrap();
+    let mut clone =
+        Machine::from_template(&received, Fresh::default(), Console::default()).unwrap();
+    let outcome = run_for(&mut clone, Duration::from_millis(20));
+    assert_eq!(outcome.unwrap(), Outcome::Interrupted);
 }
 
 /// Pone la máquina en marcha mientras dura `work`, y la devuelve parada con lo que haya dado.

@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 
 const DATA: u8 = 0;
@@ -27,7 +28,7 @@ pub struct Serial<W> {
 }
 
 /// Lo que el invitado ha dejado puesto en una [`Serial`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SerialState {
     interrupt_enable: u8,
     fifo_enabled: bool,

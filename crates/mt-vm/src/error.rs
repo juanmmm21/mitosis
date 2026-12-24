@@ -26,8 +26,10 @@ pub enum Error {
     },
     #[error("a clone needs a new {0} if its template had one, and only then")]
     PartMismatch(&'static str),
-    #[error("starting the layer of a cloned disk failed: {0}")]
+    #[error("preparing the layers of a disk failed: {0}")]
     Layer(#[source] io::Error),
+    #[error("the template does not add up: {0}")]
+    Template(&'static str),
     #[error("the guest memory is still in use")]
     MemoryInUse,
     #[error("waiting on the guest channel failed: {0}")]

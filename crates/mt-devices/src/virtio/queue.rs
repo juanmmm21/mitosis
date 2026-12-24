@@ -1,4 +1,5 @@
 use crate::ram::{BadAddress, GuestRam};
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{Ordering, fence};
 
 const DESCRIPTOR_SIZE: u64 = 16;
@@ -118,7 +119,7 @@ pub struct Chain {
 }
 
 /// Cola «split» de virtio 1.x vista desde el dispositivo.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Queue {
     pub(crate) max_size: u16,
     pub(crate) size: u32,

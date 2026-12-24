@@ -11,9 +11,11 @@ publish.workspace = true
 
 [dependencies]
 rustix.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+postcard.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 [lints]

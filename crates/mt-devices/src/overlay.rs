@@ -1,6 +1,9 @@
+use rustix::fs::{OFlags, fcntl_getfl};
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io;
 use std::ops::Range;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::ptr;
 use std::sync::Arc;
@@ -15,6 +18,21 @@ pub struct Image {
     /// De la más vieja a la más nueva.
     layers: Vec<Arc<Layer>>,
     size: u64,
+}
+
+/// Lo que hay que saber de una [`Image`], aparte de sus ficheros, para rehacerla en otro proceso.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImageState {
+    /// Por capa, el mapa de los bloques que tiene.
+    layers: Vec<Vec<u64>>,
+}
+
+impl ImageState {
+    /// Cuántos ficheros van con él.
+    #[must_use]
+    pub fn file_count(&self) -> usize {
+        self.layers.len().saturating_add(1)
+    }
 }
 
 /// Disco de copia al escribir: una imagen que nunca se toca y una capa con lo cambiado.
@@ -63,6 +81,49 @@ impl Image {
         })
     }
 
+    /// La imagen por partes. Los ficheros van en el orden en que los espera [`Image::import`].
+    #[must_use]
+    pub fn export(&self) -> (ImageState, Vec<BorrowedFd<'_>>) {
+        let layers = self.layers.iter().map(|layer| layer.written.clone());
+        let state = ImageState {
+            layers: layers.collect(),
+        };
+        let layers = self.layers.iter().map(|layer| layer.file.as_fd());
+        let files = std::iter::once(self.base.as_fd()).chain(layers);
+        (state, files.collect())
+    }
+
+    /// Rehace una imagen que llega de otro proceso. Solo acepta ficheros normales, abiertos para leer
+    /// y del tamaño del disco.
+    pub fn import(state: ImageState, files: Vec<OwnedFd>) -> io::Result<Self> {
+        let invalid = |reason| Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+        if files.len() != state.file_count() {
+            return invalid("the disk image comes with the wrong number of files");
+        }
+        for file in &files {
+            if fcntl_getfl(file)? & OFlags::ACCMODE != OFlags::RDONLY {
+                return invalid("a file of the disk image could still be written");
+            }
+        }
+        let mut files = files.into_iter().map(File::from);
+        let Some(base) = files.next() else {
+            return invalid("the disk image has no base");
+        };
+        if !base.metadata()?.is_file() {
+            return invalid("the base of the disk image is not a regular file");
+        }
+        let mut image = Self::new(base)?;
+        let words = map_words(image.size)?;
+        for (file, written) in files.zip(state.layers) {
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.len() != image.size || written.len() != words {
+                return invalid("a disk layer does not match its base");
+            }
+            image.layers.push(Arc::new(Layer { file, written }));
+        }
+        Ok(image)
+    }
+
     /// Fichero con la versión más nueva de un bloque.
     fn source(&self, block: u64) -> &File {
         let newest = self.layers.iter().rev().find(|layer| layer.contains(block));
@@ -80,8 +141,7 @@ impl Overlay {
             ));
         }
         layer.set_len(image.size)?;
-        let words = (image.size / BLOCK_SIZE).div_ceil(u64::from(u64::BITS));
-        let words = usize::try_from(words).map_err(io::Error::other)?;
+        let words = map_words(image.size)?;
         Ok(Self {
             image,
             layer: Layer {
@@ -92,13 +152,15 @@ impl Overlay {
     }
 
     /// Cierra la capa: el disco queda como imagen para otros. Si nadie escribió, no añade ninguna.
-    #[must_use]
-    pub fn freeze(self) -> Image {
+    pub fn freeze(self) -> io::Result<Image> {
         let Self { mut image, layer } = self;
         if !layer.is_empty() {
-            image.layers.push(Arc::new(layer));
+            image.layers.push(Arc::new(Layer {
+                file: read_only(&layer.file)?,
+                written: layer.written,
+            }));
         }
-        image
+        Ok(image)
     }
 
     #[must_use]
@@ -165,6 +227,18 @@ impl Overlay {
     }
 }
 
+/// Palabras del mapa de bloques de un disco.
+fn map_words(size: u64) -> io::Result<usize> {
+    let words = (size / BLOCK_SIZE).div_ceil(u64::from(u64::BITS));
+    usize::try_from(words).map_err(io::Error::other)
+}
+
+/// El mismo fichero, abierto otra vez sin permiso para escribirlo. Va por `/proc` porque la capa no
+/// tiene nombre.
+fn read_only(file: &File) -> io::Result<File> {
+    File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
 fn next_block(position: u64) -> u64 {
     (position / BLOCK_SIZE + 1) * BLOCK_SIZE
 }
@@ -216,11 +290,56 @@ mod tests {
     fn a_layer_without_changes_is_not_kept() {
         let mut disk = disk_with(&[7; 8192]);
         for _ in 0..3 {
-            disk = Overlay::new(disk.freeze(), empty()).unwrap();
+            disk = Overlay::new(disk.freeze().unwrap(), empty()).unwrap();
         }
         assert!(disk.image.layers.is_empty());
         disk.write_at(0, b"x").unwrap();
-        assert_eq!(disk.freeze().layers.len(), 1);
+        assert_eq!(disk.freeze().unwrap().layers.len(), 1);
+    }
+
+    /// Lo que hace un envío a otro proceso.
+    fn sent(image: &Image) -> (ImageState, Vec<OwnedFd>) {
+        let (state, files) = image.export();
+        let state = postcard::from_bytes(&postcard::to_stdvec(&state).unwrap()).unwrap();
+        let files = files.iter().map(|file| file.try_clone_to_owned().unwrap());
+        (state, files.collect())
+    }
+
+    #[test]
+    fn frozen_layers_cannot_be_written() {
+        let mut disk = disk_with(&[7; 8192]);
+        disk.write_at(0, b"x").unwrap();
+        let image = disk.freeze().unwrap();
+        assert!(image.layers[0].file.write_at(b"y", 0).is_err());
+    }
+
+    #[test]
+    fn an_image_that_does_not_add_up_is_refused() {
+        let base = read_only(&file_with(&[7; 8192])).unwrap();
+        let mut disk = Overlay::new(Image::new(base).unwrap(), empty()).unwrap();
+        disk.write_at(0, b"x").unwrap();
+        let image = disk.freeze().unwrap();
+        let (state, files) = sent(&image);
+        assert!(Image::import(state, files).is_ok());
+
+        let refused = |change: &dyn Fn(&mut ImageState, &mut Vec<OwnedFd>)| {
+            let (mut state, mut files) = sent(&image);
+            change(&mut state, &mut files);
+            Image::import(state, files).is_err()
+        };
+        assert!(refused(&|_, files| files.clear()));
+        assert!(refused(&|_, files| files.truncate(1)));
+        assert!(refused(&|state, _| state.layers.clear()));
+        assert!(refused(&|state, _| state.layers[0].clear()));
+        assert!(refused(&|state, _| state.layers[0].push(0)));
+        // Escribible, de otro tamaño y algo que no es un fichero.
+        assert!(refused(&|_, files| files[1] = file_with(&[0; 8192]).into()));
+        assert!(refused(&|_, files| {
+            files[1] = read_only(&file_with(&[0; 4096])).unwrap().into();
+        }));
+        assert!(refused(&|_, files| {
+            files[0] = File::open("/dev/zero").unwrap().into();
+        }));
     }
 
     #[derive(Clone, Debug)]
@@ -247,7 +366,7 @@ mod tests {
         fn every_clone_behaves_like_its_own_bytes(steps in steps()) {
             let original: Vec<u8> = (0..17 * 4096u32).map(|n| (n / 7) as u8).collect();
             let base = file_with(&original);
-            let image = Image::new(base.try_clone().unwrap()).unwrap();
+            let image = Image::new(read_only(&base).unwrap()).unwrap();
             let mut disks = vec![(Overlay::new(image, empty()).unwrap(), original.clone())];
             for (which, step) in steps {
                 let which = which.index(disks.len());
@@ -270,7 +389,9 @@ mod tests {
                     }
                     Step::Fork => {
                         let (disk, model) = disks.swap_remove(which);
-                        let image = disk.freeze();
+                        // Pasa por otro proceso antes de clonarse.
+                        let (state, files) = sent(&disk.freeze().unwrap());
+                        let image = Image::import(state, files).unwrap();
                         for _ in 0..2 {
                             let clone = Overlay::new(image.clone(), empty()).unwrap();
                             disks.push((clone, model.clone()));
