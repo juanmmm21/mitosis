@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/mt-kvm", "crates/mt-devices", "crates/mt-vm", "crates/mt-agent"]
+members = ["crates/mt-kvm", "crates/mt-devices", "crates/mt-vm", "crates/mt-agent", "crates/mitosis"]
 
 [workspace.package]
 version = "0.1.0"
