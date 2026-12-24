@@ -3,8 +3,9 @@
 use crate::AGENT_CHANNEL;
 use crate::console::Console;
 use crate::control::{Control, ControlError, Reply, Request};
+use mt_protocol::GATEWAY_ADDRESS;
 use mt_vm::{
-    BlankLayer, Config, Connector, Fresh, Host, Image, Initramfs, Kicker, Machine, Outcome,
+    BlankLayer, Config, Connector, Fresh, Host, Image, Initramfs, Kicker, Machine, Net, Outcome,
     Overlay, Template, Vsock,
 };
 use std::fs::File;
@@ -123,6 +124,7 @@ fn start(
                 memory,
                 disk: Some(disk),
                 vsock: Some(vsock),
+                net: Some(Net::new(GATEWAY_ADDRESS)),
             };
             let machine =
                 Machine::linux(host, config, &kernel, &initramfs, &command_line, console)?;
