@@ -1,11 +1,7 @@
-//! Lo que hace falta para que un sistema corriente funcione: su raíz, `/dev`, `/proc`, identidad y red
-//! local.
+//! Lo que hace falta para que un sistema corriente funcione: su raíz, `/dev`, `/proc`, identidad y red.
 
-use crate::identity;
-use rustix::io::Errno;
+use crate::{identity, network};
 use rustix::mount::{MountFlags, mount, mount_move};
-use rustix::net::netlink::SocketAddrNetlink;
-use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketType, recv, sendto, socket};
 use rustix::process::{chdir, chroot};
 use std::ffi::CStr;
 use std::io;
@@ -73,7 +69,7 @@ pub fn prepare() -> Result<bool, SetupError> {
         ensure_hosts()?;
     }
     identity::prepare()?;
-    raise_loopback().context(|| "raising the loopback interface".to_owned())?;
+    network::prepare()?;
     Ok(has_disk)
 }
 
@@ -109,42 +105,4 @@ fn ensure_hosts() -> Result<(), SetupError> {
     std::fs::create_dir_all("/etc")
         .and_then(|()| std::fs::write(path, HOSTS))
         .context(|| "writing /etc/hosts".to_owned())
-}
-
-/// Activa `lo`. Muchos tests abren puertos en 127.0.0.1, y el kernel la deja apagada.
-fn raise_loopback() -> io::Result<()> {
-    const NEW_LINK: u16 = 16;
-    const ERROR: u16 = 2;
-    const REQUEST_WITH_ACK: u16 = 1 | 4;
-    const LOOPBACK_INDEX: i32 = 1;
-    const UP: u32 = 1;
-
-    // `nlmsghdr` seguida de `ifinfomsg`, en el orden de bytes de la máquina.
-    let mut message = Vec::with_capacity(32);
-    message.extend_from_slice(&32u32.to_ne_bytes());
-    message.extend_from_slice(&NEW_LINK.to_ne_bytes());
-    message.extend_from_slice(&REQUEST_WITH_ACK.to_ne_bytes());
-    message.extend_from_slice(&[0; 8]); // secuencia y puerto
-    message.extend_from_slice(&[0; 4]); // familia y tipo
-    message.extend_from_slice(&LOOPBACK_INDEX.to_ne_bytes());
-    message.extend_from_slice(&UP.to_ne_bytes());
-    message.extend_from_slice(&UP.to_ne_bytes()); // qué bits cambian
-
-    let socket = socket(AddressFamily::NETLINK, SocketType::RAW, None)?;
-    let kernel = SocketAddrNetlink::new(0, 0);
-    sendto(&socket, &message, SendFlags::empty(), &kernel)?;
-    let mut reply = [0u8; 256];
-    let (len, _) = recv(&socket, &mut reply[..], RecvFlags::empty())?;
-
-    // La respuesta es otra cabecera de 16 bytes y un código de error, 0 si fue bien.
-    let reply = reply.get(..len).unwrap_or_default();
-    match (reply.get(4..6), reply.get(16..20)) {
-        (Some(&[k0, k1]), Some(&[c0, c1, c2, c3])) if u16::from_ne_bytes([k0, k1]) == ERROR => {
-            match i32::from_ne_bytes([c0, c1, c2, c3]) {
-                0 => Ok(()),
-                code => Err(io::Error::from_raw_os_error(-code)),
-            }
-        }
-        _ => Err(Errno::PROTO.into()),
-    }
 }
