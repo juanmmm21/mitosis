@@ -3,58 +3,21 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use mitosis::{Boot, Console, Error, Running, Supervisor};
-use mt_protocol::{Client, Command, ExitStatus, Output};
+mod common;
+
+use common::{boot, path, shell, supervisor};
+use mitosis::{Boot, Console, Error, Running};
+use mt_protocol::{Client, Command};
 use mt_vm::{Config, Machine, Outcome};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ORPHAN: &str = "MITOSIS_TEST_ORPHAN";
-
-fn supervisor() -> Supervisor {
-    let program = PathBuf::from(env!("CARGO_BIN_EXE_mitosis"));
-    Supervisor::with_program(program, std::env::temp_dir())
-}
-
-fn path(variable: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os(variable).expect("run scripts/kvm-test.sh"))
-}
-
-fn boot() -> Running {
-    let running = supervisor().boot(Boot {
-        kernel: &path("MITOSIS_KERNEL"),
-        init: &path("MITOSIS_INIT"),
-        disk: &path("MITOSIS_DISK"),
-        memory: 128 << 20,
-        command_line: "console=ttyS0 reboot=k panic=-1 quiet",
-    });
-    running.unwrap()
-}
-
-/// Ejecuta una orden de shell que tiene que ir bien. Con tope de tiempo, por si nadie contesta.
-fn shell(machine: &Running, script: &str) -> String {
-    let command = Command {
-        arguments: ["sh", "-c", script].map(Into::into).to_vec(),
-        ..Command::default()
-    };
-    let stream = machine.connect().unwrap();
-    let limit = Some(Duration::from_secs(20));
-    stream.set_read_timeout(limit).unwrap();
-    let mut text = Vec::new();
-    let status = Client::new(stream).run(command, None, |output| {
-        let (Output::Stdout(data) | Output::Stderr(data)) = output;
-        text.extend_from_slice(data);
-        Ok(())
-    });
-    let text = String::from_utf8(text).unwrap();
-    assert_eq!(status.unwrap(), ExitStatus::Code(0), "{text}");
-    text
-}
 
 fn is_running(process: u32) -> bool {
     Path::new(&format!("/proc/{process}")).exists()
