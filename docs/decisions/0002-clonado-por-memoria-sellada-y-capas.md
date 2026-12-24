@@ -119,6 +119,23 @@ Se paga una vez por página y no por clon: tres clones que escriben los mismos 1
 plantilla, no 48. La plantilla puede crecer así hasta la RAM entera de la máquina, y el tope de cada
 familia tiene que contar con ello.
 
+## Medido
+
+Con `scripts/bench.sh` en el mismo equipo (Linux 7.0, optimizado, máquinas de 128 MiB con Debian), dos
+tandas. Tiempos: 20 arranques y 100 clones por tanda, uno detrás de otro y con cada máquina en su proceso.
+
+- **Arrancar** hasta la primera respuesta: medianas de 42 y 43 ms, máximo 46. El objetivo era 150.
+- **Clon listo para trabajar**, con su puesta a punto confirmada: 4,2 y 4,5 ms, máximo 7,0. El objetivo
+  era 20. Con su primera orden contestada, 6,0 y 6,7 ms, máximo 9,1.
+- **Congelar**: 22-24 ms una máquina recién arrancada y 39 un clon. Tirar un clon, 21.
+- **Un clon parado** que ya ha contestado una orden: 2,6 MiB, medido en grupos de 20. El objetivo era menos
+  de 15. Son 2 de páginas propias y 0,6 de tablas y estructuras del kernel.
+- **La plantilla** ocupa 24,8 MiB. Si los veinte escriben después 16 MiB cada uno, cada cual gasta 17,8 más
+  y la plantilla crece 13,7 una sola vez, para todos.
+
+La memoria es la que el kernel cobra al cgroup de las máquinas, sin caché de disco. Parado, un clon casi no
+cuesta: cuántos caben lo decide lo que escriba cada uno, y eso con compilaciones de verdad está sin medir.
+
 ## Consecuencias
 
 - El límite real no es clonar, sino lo que ensucia cada clon. El supervisor mide la memoria privada
