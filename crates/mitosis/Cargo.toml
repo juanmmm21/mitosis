@@ -13,6 +13,9 @@ publish.workspace = true
 mt-protocol.workspace = true
 mt-vm.workspace = true
 clap.workspace = true
+postcard.workspace = true
+rustix.workspace = true
+serde.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 

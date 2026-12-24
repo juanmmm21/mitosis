@@ -1,4 +1,3 @@
-mod console;
 mod names;
 mod run;
 
@@ -7,6 +6,8 @@ use mt_vm::{Config, Initramfs, Machine, Outcome};
 use names::{NameError, Names};
 use run::{Limit, Program, execute};
 use std::io;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -55,6 +56,9 @@ enum Command {
         #[command(flatten)]
         program: ProgramArgs,
     },
+    /// Serve one machine to the supervisor that started this process
+    #[command(hide = true, name = mitosis::MACHINE_COMMAND)]
+    Machine,
 }
 
 #[derive(Debug, Args)]
@@ -121,6 +125,8 @@ enum Error {
     Interrupted,
     #[error("the machine stopped on its own\n{0}")]
     Stopped(String),
+    #[error("talking to the supervisor: {0}")]
+    Supervisor(#[from] mitosis::ControlError),
     #[error("no program to run")]
     NoProgram,
 }
@@ -142,6 +148,7 @@ fn main() -> ExitCode {
             program.program(),
         ),
         Command::Exec { name, program } => exec(&name, program),
+        Command::Machine => machine(),
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -183,6 +190,13 @@ fn boot(args: &MachineArgs) -> Result<u8, Error> {
 fn exec(name: &str, program: ProgramArgs) -> Result<u8, Error> {
     let program = program.program().ok_or(Error::NoProgram)?;
     execute(Names::of_user()?.connect(name)?, program)
+}
+
+/// El supervisor deja su socket en la entrada estándar: así llega sin tocar los demás descriptores.
+fn machine() -> Result<u8, Error> {
+    let socket = io::stdin().as_fd().try_clone_to_owned();
+    mitosis::serve_machine(UnixStream::from(socket.map_err(Error::Setup)?))?;
+    Ok(0)
 }
 
 impl MachineArgs {

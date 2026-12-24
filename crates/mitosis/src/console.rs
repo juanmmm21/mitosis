@@ -25,15 +25,19 @@ impl Console {
             return String::new();
         }
         let bytes: Vec<u8> = self.lock().iter().copied().collect();
-        String::from_utf8_lossy(&bytes)
-            .chars()
-            .filter(|c| *c == '\n' || !c.is_control())
-            .collect()
+        printable(&String::from_utf8_lossy(&bytes))
     }
 
     fn lock(&self) -> MutexGuard<'_, VecDeque<u8>> {
         self.tail.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Texto que puede venir del invitado, sin nada que altere el terminal.
+pub(crate) fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
 }
 
 impl Write for Console {

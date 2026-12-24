@@ -1,9 +1,9 @@
-use crate::console::Console;
 use crate::names::Names;
 use crate::{Error, MachineArgs};
+use mitosis::{AGENT_CHANNEL, Console};
 use mt_protocol::ClientError::{Closed, Protocol};
-use mt_protocol::{AGENT_PORT, Client, ExitStatus, Output, READY_PORT};
-use mt_vm::{Image, Kicker, Machine, Outcome, Overlay, Vsock, VsockPorts};
+use mt_protocol::{Client, ExitStatus, Output};
+use mt_vm::{Image, Kicker, Machine, Outcome, Overlay, Vsock};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -93,11 +93,7 @@ pub fn run(
         }
         None => (None, None),
     };
-    let ports = VsockPorts {
-        agent: AGENT_PORT,
-        ready: READY_PORT,
-    };
-    let (vsock, connector) = Vsock::new(ports, listener).map_err(Error::Setup)?;
+    let (vsock, connector) = Vsock::new(AGENT_CHANNEL, listener).map_err(Error::Setup)?;
     let mut config = args.config();
     config.disk = Some(overlay);
     config.vsock = Some(vsock);
