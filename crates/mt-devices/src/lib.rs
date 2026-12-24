@@ -1,10 +1,14 @@
 //! Dispositivos emulados. No saben nada de KVM: reciben accesos y dicen si hay interrupción.
 
+mod block;
+mod overlay;
 mod ram;
 mod serial;
 #[cfg(test)]
 mod testing;
 pub mod virtio;
 
+pub use block::Block;
+pub use overlay::{BLOCK_SIZE, Overlay};
 pub use ram::{BadAddress, GuestRam};
 pub use serial::Serial;

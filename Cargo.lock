@@ -304,6 +304,7 @@ name = "mt-devices"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "tempfile",
  "thiserror",
 ]
 
@@ -322,6 +323,7 @@ dependencies = [
  "mt-devices",
  "mt-kvm",
  "proptest",
+ "tempfile",
  "thiserror",
 ]
 
