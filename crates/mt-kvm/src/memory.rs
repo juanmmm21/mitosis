@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
 use std::fs::File;
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
@@ -32,9 +32,15 @@ pub struct GuestMemory {
     base: NonNull<u8>,
     len: usize,
     fd: Arc<OwnedFd>,
-    /// Lo que se escribe no llega a `fd`, que es el de una plantilla.
-    private: bool,
+    /// En la de un clon, cómo saber qué ha cambiado: lo que escribe no llega a `fd`, que es de su
+    /// plantilla.
+    changes: Option<PageMap>,
 }
+
+/// Qué hay detrás de cada página de este proceso, según el kernel. Se abre aparte porque el proceso de
+/// una máquina ya no puede abrir nada cuando le toca congelarse.
+#[derive(Clone, Debug)]
+pub struct PageMap(Arc<File>);
 
 /// RAM de una plantilla. El kernel impide que nadie la cambie, tampoco este proceso.
 #[derive(Clone, Debug)]
@@ -77,14 +83,17 @@ impl GuestMemory {
             base,
             len,
             fd: Arc::new(fd),
-            private: false,
+            changes: None,
         })
     }
 
     /// Congela el contenido. Solo copia si es la memoria de un clon, que está repartida entre su
     /// plantilla y sus páginas.
     pub fn seal(self) -> Result<SealedMemory> {
-        let whole = if self.private { self.merge()? } else { self };
+        let whole = match &self.changes {
+            Some(changes) => self.merge(changes)?,
+            None => self,
+        };
         let (fd, len) = (Arc::clone(&whole.fd), whole.len);
         // El kernel no sella un fichero mientras quede un mapa que pueda escribirlo.
         drop(whole);
@@ -100,10 +109,10 @@ impl GuestMemory {
     /// Lo que no está en ninguno de los dos se queda sin copiar y sin mirar: con solo leerlo, el
     /// kernel le reserva sitio en la plantilla, que acabaría ocupando toda la RAM de la máquina y no
     /// la que usa.
-    fn merge(&self) -> Result<Self> {
+    fn merge(&self, changes: &PageMap) -> Result<Self> {
         let copy = Self::new(self.size())?;
         let page = PAGE_SIZE as usize;
-        let mut wanted = self.changed_pages()?;
+        let mut wanted = changes.changed_pages(self)?;
         for range in data_ranges(&self.fd, self.len)? {
             let pages = range.start / page..range.end.div_ceil(page).min(wanted.len());
             wanted[pages].fill(true);
@@ -121,30 +130,6 @@ impl GuestMemory {
             }
         }
         Ok(copy)
-    }
-
-    /// Qué páginas de un mapa privado ya no son las de su fichero.
-    ///
-    /// Hoy el kernel también reserva en la plantilla las que un clon escribe, así que ya saldrían
-    /// entre los datos de ella. Nada promete que siga siendo así, y fallar aquí sería perder memoria
-    /// del invitado sin enterarse.
-    fn changed_pages(&self) -> Result<Vec<bool>> {
-        let failed = |source| Error::Os {
-            operation: "reading /proc/self/pagemap",
-            source,
-        };
-        let table = File::open("/proc/self/pagemap").map_err(failed)?;
-        let mut entries = vec![0; self.len / PAGE_SIZE as usize * PAGE_ENTRY_SIZE];
-        let start = self.host_address() / PAGE_SIZE * PAGE_ENTRY_SIZE as u64;
-        table.read_exact_at(&mut entries, start).map_err(failed)?;
-        let (entries, _) = entries.as_chunks::<PAGE_ENTRY_SIZE>();
-        Ok(entries
-            .iter()
-            .map(|entry| {
-                let entry = u64::from_ne_bytes(*entry);
-                entry & (PAGE_PRESENT | PAGE_SWAPPED) != 0 && entry & PAGE_OF_FILE == 0
-            })
-            .collect())
     }
 
     #[must_use]
@@ -211,6 +196,41 @@ impl GuestMemory {
     }
 }
 
+impl PageMap {
+    pub fn open() -> Result<Self> {
+        let file = File::open("/proc/self/pagemap").map_err(Self::failed)?;
+        Ok(Self(Arc::new(file)))
+    }
+
+    /// Qué páginas de un mapa privado ya no son las de su fichero.
+    ///
+    /// Hoy el kernel también reserva en la plantilla las que un clon escribe, así que ya saldrían
+    /// entre los datos de ella. Nada promete que siga siendo así, y fallar aquí sería perder memoria
+    /// del invitado sin enterarse.
+    fn changed_pages(&self, memory: &GuestMemory) -> Result<Vec<bool>> {
+        let mut entries = vec![0; memory.len / PAGE_SIZE as usize * PAGE_ENTRY_SIZE];
+        let start = memory.host_address() / PAGE_SIZE * PAGE_ENTRY_SIZE as u64;
+        self.0
+            .read_exact_at(&mut entries, start)
+            .map_err(Self::failed)?;
+        let (entries, _) = entries.as_chunks::<PAGE_ENTRY_SIZE>();
+        Ok(entries
+            .iter()
+            .map(|entry| {
+                let entry = u64::from_ne_bytes(*entry);
+                entry & (PAGE_PRESENT | PAGE_SWAPPED) != 0 && entry & PAGE_OF_FILE == 0
+            })
+            .collect())
+    }
+
+    fn failed(source: io::Error) -> Error {
+        Error::Os {
+            operation: "reading /proc/self/pagemap",
+            source,
+        }
+    }
+}
+
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         // SAFETY: es el mapa creado con el valor y ya no queda quien lo use.
@@ -228,14 +248,12 @@ impl SealedMemory {
         if seals < 0 || seals & SEALS != SEALS {
             return Err(Error::UnsealedMemory);
         }
-        let file = File::from(fd);
-        let size = file
-            .metadata()
-            .map_err(|source| Error::Os {
-                operation: "measuring guest memory",
-                source,
-            })?
-            .len();
+        let mut file = File::from(fd);
+        // Y no con `metadata`, que usa una llamada prohibida en el proceso de una máquina.
+        let size = file.seek(SeekFrom::End(0)).map_err(|source| Error::Os {
+            operation: "measuring guest memory",
+            source,
+        })?;
         let len = usize::try_from(size).map_err(|_| Error::MemorySize(size))?;
         if size == 0 || !size.is_multiple_of(PAGE_SIZE) {
             return Err(Error::MemorySize(size));
@@ -247,12 +265,12 @@ impl SealedMemory {
     }
 
     /// La memoria de un clon: empieza igual que esta y solo ocupa lo que cambie.
-    pub fn fork(&self) -> Result<GuestMemory> {
+    pub fn fork(&self, pages: &PageMap) -> Result<GuestMemory> {
         Ok(GuestMemory {
             base: map(&self.fd, self.len, libc::MAP_PRIVATE)?,
             len: self.len,
             fd: Arc::clone(&self.fd),
-            private: true,
+            changes: Some(pages.clone()),
         })
     }
 
@@ -323,6 +341,10 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
 
+    fn pages() -> PageMap {
+        PageMap::open().unwrap()
+    }
+
     fn read(memory: &GuestMemory, address: u64) -> [u8; 4] {
         let mut out = [0; 4];
         memory.read(address, &mut out).unwrap();
@@ -340,14 +362,17 @@ mod tests {
         let memory = GuestMemory::new(MIB).unwrap();
         memory.write(0, b"same").unwrap();
         let template = memory.seal().unwrap();
-        let (one, two) = (template.fork().unwrap(), template.fork().unwrap());
+        let (one, two) = (
+            template.fork(&pages()).unwrap(),
+            template.fork(&pages()).unwrap(),
+        );
         one.write(0, b"one!").unwrap();
         one.store_u16(8192, 7).unwrap();
         assert_eq!((read(&one, 0), read(&two, 0)), (*b"one!", *b"same"));
         two.write(0, b"two!").unwrap();
         assert_eq!((read(&one, 0), read(&two, 0)), (*b"one!", *b"two!"));
         assert_eq!(two.load_u16(8192).unwrap(), 0);
-        assert_eq!(read(&template.fork().unwrap(), 0), *b"same");
+        assert_eq!(read(&template.fork(&pages()).unwrap(), 0), *b"same");
     }
 
     #[test]
@@ -372,7 +397,7 @@ mod tests {
         let sealed = memory.seal().unwrap();
         let received = SealedMemory::from_fd(sealed.as_fd().try_clone_to_owned().unwrap()).unwrap();
         assert_eq!(received.size(), MIB);
-        assert_eq!(read(&received.fork().unwrap(), 4096), *b"same");
+        assert_eq!(read(&received.fork(&pages()).unwrap(), 4096), *b"same");
         let other = File::open("/dev/null").unwrap();
         assert!(matches!(
             SealedMemory::from_fd(other.into()),
@@ -386,7 +411,7 @@ mod tests {
         memory.write(0, b"zero").unwrap();
         memory.write(5 * MIB, b"five").unwrap();
         let first = memory.seal().unwrap();
-        let clone = first.fork().unwrap();
+        let clone = first.fork(&pages()).unwrap();
         clone.write(5 * MIB, b"FIVE").unwrap();
         // Donde la plantilla no tenía nada, y al final del todo.
         clone.write(9 * MIB + 4094, b"nine").unwrap();
@@ -398,7 +423,7 @@ mod tests {
         assert_eq!(used_bytes(&first), before, "copying filled the template");
         assert!(used_bytes(&second) < 32 * MIB, "it copied empty memory");
 
-        let again = second.fork().unwrap();
+        let again = second.fork(&pages()).unwrap();
         for (address, expected) in [
             (0, b"zero"),
             (5 * MIB, b"FIVE"),
@@ -408,7 +433,7 @@ mod tests {
         ] {
             assert_eq!(read(&again, address), *expected, "{address:#x}");
         }
-        let original = first.fork().unwrap();
+        let original = first.fork(&pages()).unwrap();
         assert_eq!(read(&original, 5 * MIB), *b"five");
         assert_eq!(read(&original, 9 * MIB + 4094), [0; 4]);
     }
@@ -417,21 +442,21 @@ mod tests {
     fn pages_sent_to_swap_are_not_lost() {
         let memory = GuestMemory::new(4 * MIB).unwrap();
         memory.write(0, &[1; MIB as usize]).unwrap();
-        let clone = memory.seal().unwrap().fork().unwrap();
+        let clone = memory.seal().unwrap().fork(&pages()).unwrap();
         clone.write(MIB / 2, &[2; 2 * MIB as usize]).unwrap();
         // Es una petición: sin swap, las páginas se quedan donde están y la prueba vale igual.
         // SAFETY: el mapa entero es de `clone`, y sacarlo a disco no cambia lo que se lee en él.
         let result =
             unsafe { libc::madvise(clone.base.as_ptr().cast(), clone.len, libc::MADV_PAGEOUT) };
         assert_eq!(result, 0);
-        let changed = clone.changed_pages().unwrap();
+        let changed = pages().changed_pages(&clone).unwrap();
         let first = (MIB / 2 / PAGE_SIZE) as usize;
         let count = (2 * MIB / PAGE_SIZE) as usize;
         let expected: Vec<bool> = (0..changed.len())
             .map(|page| (first..first + count).contains(&page))
             .collect();
         assert_eq!(changed, expected);
-        let copy = clone.seal().unwrap().fork().unwrap();
+        let copy = clone.seal().unwrap().fork(&pages()).unwrap();
         let mut contents = vec![0; 4 * MIB as usize];
         copy.read(0, &mut contents).unwrap();
         let expected = |index: usize| match index as u64 {
@@ -447,9 +472,9 @@ mod tests {
     fn a_clone_outlives_its_template() {
         let memory = GuestMemory::new(MIB).unwrap();
         memory.write(0, b"same").unwrap();
-        let clone = memory.seal().unwrap().fork().unwrap();
+        let clone = memory.seal().unwrap().fork(&pages()).unwrap();
         clone.write(4096, b"mine").unwrap();
-        let sealed = clone.seal().unwrap().fork().unwrap();
+        let sealed = clone.seal().unwrap().fork(&pages()).unwrap();
         assert_eq!(
             (read(&sealed, 0), read(&sealed, 4096)),
             (*b"same", *b"mine")

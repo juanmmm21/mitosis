@@ -8,6 +8,8 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
+    #[error("the process already has {0} threads, too late to enclose it")]
+    TooLateToEnclose(usize),
     #[error("unsupported KVM API version {0}")]
     ApiVersion(i32),
     #[error("this kernel's KVM lacks {0}")]

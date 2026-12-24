@@ -1,5 +1,6 @@
 //! KVM y memoria del invitado tras una interfaz segura. Es el único crate con `unsafe` (ADR 0001).
 
+mod cage;
 mod error;
 mod memory;
 pub mod random;
@@ -8,8 +9,9 @@ pub mod sys;
 mod vcpu;
 mod vm;
 
+pub use cage::enclose;
 pub use error::{Error, Result};
-pub use memory::{GuestMemory, PAGE_SIZE, SealedMemory};
+pub use memory::{GuestMemory, PAGE_SIZE, PageMap, SealedMemory};
 pub use state::VmState;
 pub use vcpu::{Exit, Kicker, Vcpu};
 pub use vm::{Kvm, Vm};

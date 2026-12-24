@@ -305,6 +305,48 @@ pub(crate) const GET_XCRS: u64 = request(READ, 0xa6, size_of::<ExtendedControlRe
 pub(crate) const SET_XCRS: u64 = request(WRITE, 0xa7, size_of::<ExtendedControlRegs>());
 pub(crate) const GET_XSAVE2: u64 = request(READ, 0xcf, XSAVE_MIN_SIZE);
 
+/// Todo lo que se le pide a KVM, con lo más frecuente delante: es lo único que deja pasar la jaula.
+pub(crate) const REQUESTS: [u64; 38] = [
+    RUN,
+    GET_API_VERSION,
+    CREATE_VM,
+    GET_MSR_INDEX_LIST,
+    CHECK_EXTENSION,
+    GET_VCPU_MMAP_SIZE,
+    GET_SUPPORTED_CPUID,
+    CREATE_VCPU,
+    SET_USER_MEMORY_REGION,
+    SET_TSS_ADDR,
+    CREATE_IRQCHIP,
+    IRQ_LINE,
+    GET_IRQCHIP,
+    SET_IRQCHIP,
+    CREATE_PIT2,
+    SET_CLOCK,
+    GET_CLOCK,
+    GET_PIT2,
+    SET_PIT2,
+    GET_REGS,
+    SET_REGS,
+    GET_SREGS,
+    SET_SREGS,
+    GET_MSRS,
+    SET_MSRS,
+    GET_LAPIC,
+    SET_LAPIC,
+    SET_CPUID2,
+    GET_MP_STATE,
+    SET_MP_STATE,
+    GET_VCPU_EVENTS,
+    SET_VCPU_EVENTS,
+    GET_DEBUGREGS,
+    SET_DEBUGREGS,
+    SET_XSAVE,
+    GET_XCRS,
+    SET_XCRS,
+    GET_XSAVE2,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;

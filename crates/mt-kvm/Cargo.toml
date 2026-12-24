@@ -17,6 +17,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 postcard.workspace = true
+tempfile.workspace = true
 
 # El único crate con unsafe (ADR 0001): no hereda el forbid del workspace.
 [lints.rust]
