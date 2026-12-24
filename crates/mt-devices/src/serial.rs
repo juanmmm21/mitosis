@@ -23,6 +23,12 @@ const MSR_CONNECTED: u8 = 0xb0;
 #[derive(Debug)]
 pub struct Serial<W> {
     output: W,
+    state: SerialState,
+}
+
+/// Lo que el invitado ha dejado puesto en una [`Serial`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SerialState {
     interrupt_enable: u8,
     fifo_enabled: bool,
     line_control: u8,
@@ -36,8 +42,7 @@ impl<W: Write> Serial<W> {
     pub const PORT_COUNT: u16 = 8;
 
     pub fn new(output: W) -> Self {
-        Self {
-            output,
+        let state = SerialState {
             interrupt_enable: 0,
             fifo_enabled: false,
             line_control: 0,
@@ -45,34 +50,43 @@ impl<W: Write> Serial<W> {
             scratch: 0,
             divisor: [0x0c, 0],
             transmit_empty_pending: false,
-        }
+        };
+        Self::restore(output, state)
+    }
+
+    pub fn restore(output: W, state: SerialState) -> Self {
+        Self { output, state }
+    }
+
+    pub fn save(&self) -> SerialState {
+        self.state.clone()
     }
 
     /// Escribe un registro. Devuelve `true` si hay que lanzar la interrupción.
     pub fn write(&mut self, register: u8, value: u8) -> io::Result<bool> {
         match register {
             DATA | INTERRUPT_ENABLE if self.divisor_access() => {
-                self.divisor[usize::from(register)] = value;
+                self.state.divisor[usize::from(register)] = value;
             }
             DATA => {
                 // En bucle local el byte no sale por la línea: lo usa Linux para probar el chip.
-                if self.modem_control & MCR_LOOPBACK == 0 {
+                if self.state.modem_control & MCR_LOOPBACK == 0 {
                     self.output.write_all(&[value])?;
                     self.output.flush()?;
                 }
                 return Ok(self.raise_transmit_empty());
             }
             INTERRUPT_ENABLE => {
-                let newly_enabled = value & !self.interrupt_enable & IER_TRANSMIT_EMPTY != 0;
-                self.interrupt_enable = value & 0x0f;
+                let newly_enabled = value & !self.state.interrupt_enable & IER_TRANSMIT_EMPTY != 0;
+                self.state.interrupt_enable = value & 0x0f;
                 if newly_enabled {
                     return Ok(self.raise_transmit_empty());
                 }
             }
-            INTERRUPT_ID => self.fifo_enabled = value & FCR_FIFO_ENABLE != 0,
-            LINE_CONTROL => self.line_control = value,
-            MODEM_CONTROL => self.modem_control = value & 0x1f,
-            SCRATCH => self.scratch = value,
+            INTERRUPT_ID => self.state.fifo_enabled = value & FCR_FIFO_ENABLE != 0,
+            LINE_CONTROL => self.state.line_control = value,
+            MODEM_CONTROL => self.state.modem_control = value & 0x1f,
+            SCRATCH => self.state.scratch = value,
             _ => {}
         }
         Ok(false)
@@ -80,44 +94,48 @@ impl<W: Write> Serial<W> {
 
     pub fn read(&mut self, register: u8) -> u8 {
         match register {
-            DATA | INTERRUPT_ENABLE if self.divisor_access() => self.divisor[usize::from(register)],
-            INTERRUPT_ENABLE => self.interrupt_enable,
+            DATA | INTERRUPT_ENABLE if self.divisor_access() => {
+                self.state.divisor[usize::from(register)]
+            }
+            INTERRUPT_ENABLE => self.state.interrupt_enable,
             INTERRUPT_ID => {
-                let fifo = if self.fifo_enabled {
+                let fifo = if self.state.fifo_enabled {
                     IIR_FIFO_ENABLED
                 } else {
                     0
                 };
                 // Leer este registro da por atendida la interrupción de transmisor vacío.
-                let cause = if std::mem::take(&mut self.transmit_empty_pending) {
+                let cause = if std::mem::take(&mut self.state.transmit_empty_pending) {
                     IIR_TRANSMIT_EMPTY
                 } else {
                     IIR_NONE
                 };
                 fifo | cause
             }
-            LINE_CONTROL => self.line_control,
-            MODEM_CONTROL => self.modem_control,
+            LINE_CONTROL => self.state.line_control,
+            MODEM_CONTROL => self.state.modem_control,
             LINE_STATUS => LSR_TRANSMITTER_IDLE,
-            MODEM_STATUS if self.modem_control & MCR_LOOPBACK != 0 => self.looped_modem_status(),
+            MODEM_STATUS if self.state.modem_control & MCR_LOOPBACK != 0 => {
+                self.looped_modem_status()
+            }
             MODEM_STATUS => MSR_CONNECTED,
-            SCRATCH => self.scratch,
+            SCRATCH => self.state.scratch,
             _ => 0,
         }
     }
 
     fn divisor_access(&self) -> bool {
-        self.line_control & LCR_DIVISOR_ACCESS != 0
+        self.state.line_control & LCR_DIVISOR_ACCESS != 0
     }
 
     fn raise_transmit_empty(&mut self) -> bool {
-        self.transmit_empty_pending = self.interrupt_enable & IER_TRANSMIT_EMPTY != 0;
-        self.transmit_empty_pending
+        self.state.transmit_empty_pending = self.state.interrupt_enable & IER_TRANSMIT_EMPTY != 0;
+        self.state.transmit_empty_pending
     }
 
     /// En bucle local, las salidas DTR, RTS, OUT1 y OUT2 vuelven como DSR, CTS, RI y DCD.
     fn looped_modem_status(&self) -> u8 {
-        let control = self.modem_control;
+        let control = self.state.modem_control;
         ((control & 0x01) << 5)
             | ((control & 0x02) << 3)
             | ((control & 0x04) << 4)
@@ -160,6 +178,17 @@ mod tests {
         assert_eq!(serial.read(INTERRUPT_ID), IIR_TRANSMIT_EMPTY);
         assert_eq!(serial.read(INTERRUPT_ID), IIR_NONE);
         assert!(serial.write(DATA, b'a').unwrap());
+    }
+
+    #[test]
+    fn a_restored_port_goes_on_with_a_pending_interrupt() {
+        let mut serial = Serial::new(Vec::new());
+        serial.write(SCRATCH, 0x5a).unwrap();
+        serial.write(INTERRUPT_ENABLE, IER_TRANSMIT_EMPTY).unwrap();
+        let mut restored = Serial::restore(Vec::new(), serial.save());
+        assert_eq!(restored.read(SCRATCH), 0x5a);
+        assert_eq!(restored.read(INTERRUPT_ID), IIR_TRANSMIT_EMPTY);
+        assert!(restored.write(DATA, b'a').unwrap());
     }
 
     proptest! {
