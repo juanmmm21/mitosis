@@ -4,7 +4,8 @@ use crate::AGENT_CHANNEL;
 use crate::console::Console;
 use crate::control::{Control, ControlError, Reply, Request};
 use mt_vm::{
-    Config, Connector, Fresh, Image, Initramfs, Kicker, Machine, Outcome, Overlay, Template, Vsock,
+    BlankLayer, Config, Connector, Fresh, Host, Image, Initramfs, Kicker, Machine, Outcome,
+    Overlay, Template, Vsock,
 };
 use std::fs::File;
 use std::io::{self, Read};
@@ -29,13 +30,19 @@ type Started = (Machine<Console>, Option<Connector>);
 
 /// Atiende a un supervisor hasta que la máquina acabe. Si el supervisor desaparece antes, termina el
 /// proceso entero: nadie más puede usar la máquina.
+///
+/// Encierra el proceso antes de leer nada, así que hay que llamarla sin más hilos en marcha.
 pub fn serve(supervisor: UnixStream) -> Result<(), ControlError> {
     let control = Control::new(supervisor)?;
+    let host = match prepare() {
+        Ok(host) => host,
+        Err(error) => return control.send(&Reply::Failed(error.to_string()), &[]),
+    };
     let Some((request, files)) = control.receive(None)? else {
         return Ok(());
     };
-    let console = Console::default();
-    let (mut machine, connector) = match start(request, files, console.clone()) {
+    let console = Console::new(matches!(request, Request::Boot { verbose: true, .. }));
+    let (mut machine, connector) = match start(&host, request, files, console.clone()) {
         Ok(started) => started,
         Err(error) => return control.send(&Reply::Failed(error.to_string()), &[]),
     };
@@ -64,6 +71,13 @@ pub fn serve(supervisor: UnixStream) -> Result<(), ControlError> {
     control.send(&reply, &[])
 }
 
+/// Abre lo único que no puede traer el supervisor y cierra la puerta.
+fn prepare() -> Result<Host, mt_vm::Error> {
+    let host = Host::open()?;
+    mt_vm::enclose()?;
+    Ok(host)
+}
+
 /// Lo que pide el supervisor con la máquina en marcha.
 fn listen(control: &Control, connector: Option<&Connector>, kicker: &Kicker) {
     loop {
@@ -84,6 +98,7 @@ fn listen(control: &Control, connector: Option<&Connector>, kicker: &Kicker) {
 }
 
 fn start(
+    host: &Host,
     request: Request,
     mut files: Vec<OwnedFd>,
     console: Console,
@@ -92,41 +107,52 @@ fn start(
         Request::Boot {
             memory,
             command_line,
+            verbose: _,
         } => {
-            let [kernel, init, base, layer] =
-                <[OwnedFd; 4]>::try_from(files).map_err(|_| StartError::Request)?;
+            let [kernel, init, base, writable, read_only] =
+                <[OwnedFd; 5]>::try_from(files).map_err(|_| StartError::Request)?;
             let kernel = read("kernel", kernel)?;
             let initramfs = Initramfs::with_init(&read("init", init)?)?.finish()?;
             let disk = Image::new(base.into())
-                .and_then(|image| Overlay::new(image, layer.into()))
+                .and_then(|image| Overlay::new(image, blank(writable, read_only)))
                 .map_err(|error| StartError::File("disk", error))?;
-            let (vsock, connector) =
-                Vsock::new(AGENT_CHANNEL, None).map_err(StartError::Channel)?;
+            let (vsock, connector) = Vsock::new(AGENT_CHANNEL).map_err(StartError::Channel)?;
             let config = Config {
                 memory,
                 disk: Some(disk),
                 vsock: Some(vsock),
             };
-            let machine = Machine::linux(config, &kernel, &initramfs, &command_line, console)?;
+            let machine =
+                Machine::linux(host, config, &kernel, &initramfs, &command_line, console)?;
             Ok((machine, Some(connector)))
         }
         Request::Clone(state) => {
-            let layer = if state.has_disk() { files.pop() } else { None };
+            let layer = if state.has_disk() {
+                let read_only = files.pop().ok_or(StartError::Request)?;
+                let writable = files.pop().ok_or(StartError::Request)?;
+                Some(blank(writable, read_only))
+            } else {
+                None
+            };
             let has_channel = state.has_channel();
             let template = Template::import(*state, files)?;
             let (vsock, connector) = if has_channel {
-                Some(Vsock::new(AGENT_CHANNEL, None).map_err(StartError::Channel)?).unzip()
+                Some(Vsock::new(AGENT_CHANNEL).map_err(StartError::Channel)?).unzip()
             } else {
                 (None, None)
             };
-            let fresh = Fresh {
-                layer: layer.map(File::from),
-                vsock,
-            };
-            let machine = Machine::from_template(&template, fresh, console)?;
+            let fresh = Fresh { layer, vsock };
+            let machine = Machine::from_template(host, &template, fresh, console)?;
             Ok((machine, connector))
         }
         Request::Connect | Request::Freeze => Err(StartError::Request),
+    }
+}
+
+fn blank(writable: OwnedFd, read_only: OwnedFd) -> BlankLayer {
+    BlankLayer {
+        writable: writable.into(),
+        read_only: read_only.into(),
     }
 }
 

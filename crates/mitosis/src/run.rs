@@ -1,18 +1,17 @@
 use crate::names::Names;
 use crate::{Error, MachineArgs};
-use mitosis::{AGENT_CHANNEL, Console};
+use mitosis::ControlError::TimedOut;
+use mitosis::Error::Control;
+use mitosis::{Boot, Running, Supervisor};
 use mt_protocol::ClientError::{Closed, Protocol};
 use mt_protocol::{Client, ExitStatus, Output};
-use mt_vm::{Image, Kicker, Machine, Outcome, Overlay, Vsock};
 use std::ffi::OsString;
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
@@ -28,48 +27,8 @@ pub struct Program {
     pub interactive: bool,
 }
 
-/// Tiempo máximo de una máquina. Al soltarlo se cancela.
-pub struct Limit {
-    seconds: Option<u64>,
-    reached: Arc<AtomicBool>,
-    _cancel: Sender<()>,
-}
-
-impl Limit {
-    pub fn start(seconds: Option<u64>, kicker: Kicker) -> Self {
-        let (cancel, cancelled) = mpsc::channel();
-        let reached = Arc::new(AtomicBool::new(false));
-        if let Some(seconds) = seconds {
-            let reached = Arc::clone(&reached);
-            thread::spawn(move || {
-                let limit = Duration::from_secs(seconds);
-                if cancelled.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
-                    reached.store(true, Ordering::SeqCst);
-                    kicker.kick();
-                }
-            });
-        }
-        Self {
-            seconds,
-            reached,
-            _cancel: cancel,
-        }
-    }
-
-    fn was_reached(&self) -> bool {
-        self.reached.load(Ordering::SeqCst)
-    }
-
-    /// Por qué se cortó la máquina.
-    pub fn explain(&self) -> Error {
-        match self.seconds {
-            Some(seconds) if self.was_reached() => Error::TimedOut(seconds),
-            _ => Error::Interrupted,
-        }
-    }
-}
-
-/// Arranca una máquina con disco. Con programa, dura lo que él; sin programa, hasta que la paren.
+/// Arranca una máquina con disco, en su propio proceso. Con programa, dura lo que él; sin programa, hasta
+/// que la paren.
 pub fn run(
     args: &MachineArgs,
     disk: &Path,
@@ -77,68 +36,74 @@ pub fn run(
     name: Option<&str>,
     program: Option<Program>,
 ) -> Result<u8, Error> {
-    let (kernel, initramfs) = args.load()?;
-    let at = |path: &Path| {
-        let path = path.to_owned();
-        move |source| Error::File { path, source }
-    };
-    let base = File::open(disk).map_err(at(disk))?;
-    let layer = tempfile::tempfile_in(scratch).map_err(at(scratch))?;
-    let overlay = Overlay::new(Image::new(base).map_err(at(disk))?, layer).map_err(at(scratch))?;
-
     let (listener, _reservation) = match name {
-        Some(name) => {
-            let (listener, reservation) = Names::of_user()?.reserve(name)?;
-            (Some(listener), Some(reservation))
-        }
+        Some(name) => Some(Names::of_user()?.reserve(name)?).unzip(),
         None => (None, None),
     };
-    let (vsock, connector) = Vsock::new(AGENT_CHANNEL, listener).map_err(Error::Setup)?;
-    let mut config = args.config();
-    config.disk = Some(overlay);
-    config.vsock = Some(vsock);
-
-    let console = Console::new(args.verbose);
-    let mut machine = Machine::linux(
-        config,
-        &kernel,
-        &initramfs,
-        &args.command_line(),
-        console.clone(),
-    )?;
-    let kicker = machine.kicker();
-    let limit = Limit::start(args.timeout, kicker.clone());
+    let machine = Supervisor::new(scratch.to_owned()).boot(Boot {
+        kernel: &args.kernel,
+        init: &args.init,
+        disk,
+        memory: args.memory_size(),
+        command_line: &args.command_line(),
+        verbose: args.verbose,
+    })?;
+    let machine = Arc::new(machine);
     let request = match program {
-        Some(program) => Some((connector.connect().map_err(Error::Setup)?, program)),
+        Some(program) => Some((machine.connect()?, program)),
         None => None,
     };
-    // La máquina se destruye al acabar su hilo, y con ella se cierra la conexión del programa.
-    let (ended, wait_end) = mpsc::channel::<()>();
-    let guest = thread::spawn(move || {
-        let outcome = machine.run();
-        drop(ended);
-        outcome
-    });
-
-    let result = request.map(|(stream, program)| execute(stream, program));
-    let cut_off = matches!(result, Some(Err(Error::Client(Closed | Protocol(_)))));
-    if cut_off {
-        // Lo normal es que se esté cayendo: si se la corta ya, no llega a contar por qué.
-        let _ = wait_end.recv_timeout(LAST_WORDS);
+    if let Some(listener) = listener {
+        let machine = Arc::clone(&machine);
+        // Suelto a propósito: espera a quien llame, y el proceso acaba sin él.
+        thread::spawn(move || serve_callers(&listener, &machine));
     }
-    if result.is_some() {
-        kicker.kick();
-    }
-    let outcome = match guest.join() {
-        Ok(outcome) => outcome,
-        Err(panic) => std::panic::resume_unwind(panic),
+    let Some((stream, program)) = request else {
+        return Err(match machine.wait_for_end(args.limit()) {
+            Control(TimedOut) => args.timed_out(),
+            end => end.into(),
+        });
     };
-    match (result, outcome) {
-        (Some(result), _) if !cut_off => result,
-        (_, Err(error)) => Err(error.into()),
-        (_, Ok(Outcome::Finished)) => Err(Error::Stopped(console.tail())),
-        (Some(result), _) if !limit.was_reached() => result,
-        (_, Ok(Outcome::Interrupted)) => Err(limit.explain()),
+
+    let (finished, result) = mpsc::channel();
+    // Aparte, porque puede estar esperando a la entrada estándar cuando venza el plazo.
+    let program = thread::spawn(move || finished.send(execute(stream, program)));
+    let result = match args.limit() {
+        Some(limit) => result.recv_timeout(limit),
+        None => result.recv().map_err(RecvTimeoutError::from),
+    };
+    match result {
+        // Lo normal es que se esté cayendo: si se la corta ya, no llega a contar por qué.
+        Ok(Err(Error::Client(error @ (Closed | Protocol(_))))) => {
+            Err(match machine.wait_for_end(Some(LAST_WORDS)) {
+                Control(TimedOut) => error.into(),
+                end => end.into(),
+            })
+        }
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(args.timed_out()),
+        // Solo se va sin contestar si ha entrado en pánico.
+        Err(RecvTimeoutError::Disconnected) => match program.join() {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(_) => Err(Error::Client(Closed)),
+        },
+    }
+}
+
+/// Pasa a la máquina cada conexión de `mitosis exec`.
+fn serve_callers(listener: &UnixListener, machine: &Running) {
+    for stream in listener.incoming() {
+        let handed_over = match stream {
+            Ok(stream) => machine.hand_over(&stream).is_ok(),
+            Err(error) => matches!(
+                error.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+            ),
+        };
+        // Insistir sería dar vueltas en vacío; al soltar el socket, a quien llame se le rechaza.
+        if !handed_over {
+            return;
+        }
     }
 }
 

@@ -27,12 +27,14 @@ const SEND_LIMIT: Duration = Duration::from_secs(10);
 /// Lo que pide el supervisor. El primer mensaje crea la máquina.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Request {
-    /// Con cuatro ficheros: kernel, init, imagen del disco y capa vacía.
+    /// Con cinco ficheros: kernel, init, imagen del disco y los dos de una capa vacía.
     Boot {
         memory: u64,
         command_line: String,
+        /// Sacar la consola por la salida de errores.
+        verbose: bool,
     },
-    /// Con los ficheros de la plantilla y, si tiene disco, una capa vacía al final.
+    /// Con los ficheros de la plantilla y, si tiene disco, los dos de una capa vacía al final.
     Clone(Box<TemplateState>),
     /// Con un socket que hay que conectar al agente.
     Connect,

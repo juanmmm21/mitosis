@@ -8,7 +8,7 @@ mod common;
 use common::{boot, path, shell, supervisor};
 use mitosis::{Boot, Console, Error, Running};
 use mt_protocol::{Client, Command};
-use mt_vm::{Config, Machine, Outcome};
+use mt_vm::{Config, Host, Machine, Outcome};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -135,7 +135,8 @@ fn a_machine_without_an_agent_cannot_be_told_apart() {
         vsock: None,
     };
     let code = [0xeb, 0xfe]; // jmp a sí mismo
-    let mut machine = Machine::bare(config, &code, Console::default()).unwrap();
+    let mut machine =
+        Machine::bare(&Host::open().unwrap(), config, &code, Console::default()).unwrap();
     let kicker = machine.kicker();
     let kick = thread::spawn(move || {
         thread::sleep(Duration::from_millis(20));
@@ -169,7 +170,7 @@ fn a_clone_that_dies_does_not_take_the_others_with_it() {
     };
     let stream = crashed.connect().unwrap();
     assert!(Client::new(stream).run(command, None, |_| Ok(())).is_err());
-    match crashed.wait_for_end(Duration::from_secs(10)) {
+    match crashed.wait_for_end(Some(Duration::from_secs(10))) {
         Error::Stopped { console, .. } => assert!(console.contains("Kernel panic"), "{console}"),
         other => panic!("{other}"),
     }
@@ -182,6 +183,27 @@ fn a_clone_that_dies_does_not_take_the_others_with_it() {
 
 #[test]
 #[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn every_thread_of_every_machine_is_caged() {
+    let check = |machine: &Running| {
+        shell(machine, "true");
+        let tasks = format!("/proc/{}/task", machine.process_id());
+        let tasks: Vec<_> = std::fs::read_dir(tasks).unwrap().collect();
+        assert!(tasks.len() > 1);
+        for task in tasks {
+            let status = std::fs::read_to_string(task.unwrap().path().join("status")).unwrap();
+            for expected in ["NoNewPrivs:\t1\n", "Seccomp:\t2\n"] {
+                assert!(status.contains(expected), "{status}");
+            }
+        }
+    };
+    let original = boot();
+    check(&original);
+    let clone = supervisor().clone_of(&original.freeze().unwrap()).unwrap();
+    check(&clone);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
 fn a_machine_that_cannot_start_says_why() {
     let refused = supervisor().boot(Boot {
         // No es un kernel.
@@ -190,6 +212,7 @@ fn a_machine_that_cannot_start_says_why() {
         disk: &path("MITOSIS_DISK"),
         memory: 128 << 20,
         command_line: "",
+        verbose: false,
     });
     match refused {
         Err(Error::Refused(reason)) => assert!(reason.contains("vmlinux"), "{reason}"),

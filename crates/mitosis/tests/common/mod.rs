@@ -21,6 +21,7 @@ pub fn boot() -> Running {
         disk: &path("MITOSIS_DISK"),
         memory: 128 << 20,
         command_line: "console=ttyS0 reboot=k panic=-1 quiet",
+        verbose: false,
     });
     running.unwrap()
 }

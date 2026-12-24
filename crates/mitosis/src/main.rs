@@ -2,14 +2,16 @@ mod names;
 mod run;
 
 use clap::{Args, Parser, Subcommand};
-use mt_vm::{Config, Initramfs, Machine, Outcome};
+use mt_vm::{Config, Host, Initramfs, Machine, Outcome};
 use names::{NameError, Names};
-use run::{Limit, Program, execute};
+use run::{Program, execute};
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 const COMMAND_LINE: &str = "console=ttyS0 reboot=k panic=-1";
@@ -117,14 +119,12 @@ enum Error {
     Machine(#[from] mt_vm::Error),
     #[error(transparent)]
     Client(#[from] mt_protocol::ClientError),
-    #[error("setting up the machine: {0}")]
+    #[error(transparent)]
+    Running(#[from] mitosis::Error),
+    #[error("receiving the socket of the supervisor: {0}")]
     Setup(#[source] io::Error),
     #[error("the machine did not finish in {0} s")]
     TimedOut(u64),
-    #[error("the machine was interrupted")]
-    Interrupted,
-    #[error("the machine stopped on its own\n{0}")]
-    Stopped(String),
     #[error("talking to the supervisor: {0}")]
     Supervisor(#[from] mitosis::ControlError),
     #[error("no program to run")]
@@ -166,24 +166,43 @@ fn main() -> ExitCode {
 
 /// Arranca sin disco ni canal y cuenta lo que tarda en apagarse desde que se empieza a crear.
 fn boot(args: &MachineArgs) -> Result<u8, Error> {
-    let (kernel, initramfs) = args.load()?;
+    let kernel = read(&args.kernel)?;
+    let initramfs = Initramfs::with_init(&read(&args.init)?)?.finish()?;
+    let config = Config {
+        memory: args.memory_size(),
+        disk: None,
+        vsock: None,
+    };
     let start = Instant::now();
+    let host = Host::open()?;
+    mt_vm::enclose().map_err(mt_vm::Error::from)?;
+    let command_line = args.command_line();
     let mut machine = Machine::linux(
-        args.config(),
+        &host,
+        config,
         &kernel,
         &initramfs,
-        &args.command_line(),
+        &command_line,
         io::stdout(),
     )?;
-    let limit = Limit::start(args.timeout, machine.kicker());
+    let kicker = machine.kicker();
+    let (finished, wait) = mpsc::channel::<()>();
+    if let Some(limit) = args.limit() {
+        thread::spawn(move || {
+            if wait.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+                kicker.kick();
+            }
+        });
+    }
     let outcome = machine.run()?;
+    drop(finished);
     let elapsed: Duration = start.elapsed();
     match outcome {
         Outcome::Finished => {
             eprintln!("guest finished after {:.1} ms", elapsed.as_secs_f64() * 1e3);
             Ok(0)
         }
-        Outcome::Interrupted => Err(limit.explain()),
+        Outcome::Interrupted => Err(args.timed_out()),
     }
 }
 
@@ -200,18 +219,17 @@ fn machine() -> Result<u8, Error> {
 }
 
 impl MachineArgs {
-    fn load(&self) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        let kernel = read(&self.kernel)?;
-        let initramfs = Initramfs::with_init(&read(&self.init)?)?.finish()?;
-        Ok((kernel, initramfs))
+    /// En bytes.
+    fn memory_size(&self) -> u64 {
+        self.memory << 20
     }
 
-    fn config(&self) -> Config {
-        Config {
-            memory: self.memory << 20,
-            disk: None,
-            vsock: None,
-        }
+    fn limit(&self) -> Option<Duration> {
+        self.timeout.map(Duration::from_secs)
+    }
+
+    fn timed_out(&self) -> Error {
+        Error::TimedOut(self.timeout.unwrap_or_default())
     }
 
     fn command_line(&self) -> String {

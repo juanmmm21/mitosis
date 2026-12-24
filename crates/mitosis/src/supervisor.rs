@@ -2,14 +2,17 @@ use crate::MACHINE_COMMAND;
 use crate::console::printable;
 use crate::control::{Control, ControlError, Reply, Request};
 use mt_protocol::{Client, ClientError, ENTROPY_SIZE, ProtocolError, Renewal};
-use mt_vm::Template;
+use mt_vm::{BlankLayer, Template};
+use rustix::process::Signal;
 use rustix::rand::{GetRandomFlags, getrandom};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Crear la máquina, sin contar lo que tarde en arrancar lo de dentro.
@@ -32,6 +35,8 @@ pub enum Error {
     Control(#[from] ControlError),
     #[error("the process of a machine ended without saying why")]
     Vanished,
+    #[error("the process of a machine was killed for trying something its cage forbids")]
+    Forbidden,
     #[error("the process of a machine answered out of turn")]
     Unexpected,
     #[error("the process of a machine could not do it: {0}")]
@@ -62,6 +67,8 @@ pub struct Boot<'a> {
     /// En bytes.
     pub memory: u64,
     pub command_line: &'a str,
+    /// Sacar la consola del invitado por la salida de errores de este proceso.
+    pub verbose: bool,
 }
 
 /// Pone cada máquina en su propio proceso y le pasa abierto todo lo que necesita.
@@ -81,13 +88,33 @@ pub struct Running {
 }
 
 #[derive(Debug)]
-struct Process(Child);
+struct Process {
+    child: Mutex<Child>,
+    id: u32,
+}
+
+impl Process {
+    fn new(child: Child) -> Self {
+        let id = child.id();
+        let child = Mutex::new(child);
+        Self { child, id }
+    }
+
+    /// Se asegura de que acaba. Devuelve si fue por saltarse la jaula: quien murió así ya no cambia de
+    /// causa por que lo maten después.
+    fn end(&self) -> bool {
+        let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        // Si ya ha acabado, no hay nada que matar.
+        let _ = child.kill();
+        child
+            .wait()
+            .is_ok_and(|status| status.signal() == Some(Signal::SYS.as_raw()))
+    }
+}
 
 impl Drop for Process {
     fn drop(&mut self) {
-        // Si ya ha acabado, no hay nada que matar.
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        self.end();
     }
 }
 
@@ -117,8 +144,15 @@ impl Supervisor {
         let request = Request::Boot {
             memory: boot.memory,
             command_line: boot.command_line.to_owned(),
+            verbose: boot.verbose,
         };
-        let files = [kernel.as_fd(), init.as_fd(), disk.as_fd(), layer.as_fd()];
+        let files = [
+            kernel.as_fd(),
+            init.as_fd(),
+            disk.as_fd(),
+            layer.writable.as_fd(),
+            layer.read_only.as_fd(),
+        ];
         self.start(&request, &files)
     }
 
@@ -133,16 +167,20 @@ impl Supervisor {
             return Err(Error::NoAgent);
         }
         let layer = state.has_disk().then(|| self.layer()).transpose()?;
-        files.extend(layer.as_ref().map(AsFd::as_fd));
+        if let Some(layer) = &layer {
+            files.extend([layer.writable.as_fd(), layer.read_only.as_fd()]);
+        }
         self.start(&Request::Clone(Box::new(state)), &files)?
             .renewed()
     }
 
-    fn layer(&self) -> Result<File> {
-        tempfile::tempfile_in(&self.scratch).map_err(|source| Error::File {
-            path: self.scratch.clone(),
-            source,
-        })
+    fn layer(&self) -> Result<BlankLayer> {
+        tempfile::tempfile_in(&self.scratch)
+            .and_then(BlankLayer::new)
+            .map_err(|source| Error::File {
+                path: self.scratch.clone(),
+                source,
+            })
     }
 
     fn start(&self, request: &Request, files: &[BorrowedFd<'_>]) -> Result<Running> {
@@ -159,10 +197,10 @@ impl Supervisor {
             .map_err(Error::Process)?;
         let running = Running {
             control,
-            process: Process(process),
+            process: Process::new(process),
         };
         running.send(request, files)?;
-        match running.reply(START_LIMIT)? {
+        match running.reply(Some(START_LIMIT))? {
             (Reply::Started, _) => Ok(running),
             (other, _) => Err(explain(other)),
         }
@@ -172,7 +210,7 @@ impl Supervisor {
 impl Running {
     #[must_use]
     pub fn process_id(&self) -> u32 {
-        self.process.0.id()
+        self.process.id
     }
 
     /// Abre una conexión con el agente. Se puede usar ya; lo escrito espera a que esté listo. Si la
@@ -181,6 +219,13 @@ impl Running {
         let (ours, theirs) = UnixStream::pair().map_err(|error| Error::Control(error.into()))?;
         self.send(&Request::Connect, &[theirs.as_fd()])?;
         Ok(ours)
+    }
+
+    /// Como [`Running::connect`], con un socket que ya tiene a alguien al otro lado. Si falla no pregunta
+    /// por qué: se puede llamar mientras otro hilo está en [`Running::wait_for_end`], y le quitaría la
+    /// respuesta.
+    pub fn hand_over(&self, stream: &UnixStream) -> Result<()> {
+        Ok(self.control.send(&Request::Connect, &[stream.as_fd()])?)
     }
 
     fn renewed(self) -> Result<Self> {
@@ -195,7 +240,7 @@ impl Running {
         match agent.renew(Renewal { entropy, time }, RENEW_LIMIT) {
             Ok(()) => Ok(self),
             // Si ha cortado, el clon se está cayendo y es él quien sabe por qué.
-            Err(error) if is_cut_off(&error) => Err(self.wait_for_end(LAST_WORDS)),
+            Err(error) if is_cut_off(&error) => Err(self.wait_for_end(Some(LAST_WORDS))),
             Err(error) => Err(Error::Renewal(error)),
         }
     }
@@ -204,7 +249,7 @@ impl Running {
     /// quien pudiera cambiarla.
     pub fn freeze(self) -> Result<Template> {
         self.send(&Request::Freeze, &[])?;
-        let (state, files) = match self.reply(FREEZE_LIMIT)? {
+        let (state, files) = match self.reply(Some(FREEZE_LIMIT))? {
             (Reply::Frozen(state), files) => (state, files),
             (other, _) => return Err(explain(other)),
         };
@@ -214,7 +259,7 @@ impl Running {
 
     /// Espera a que la máquina pare sola y dice por qué. Es lo que toca cuando el agente corta sin que
     /// nadie se lo pida: suele estar cayéndose, y congelarla entonces guardaría la caída.
-    pub fn wait_for_end(self, limit: Duration) -> Error {
+    pub fn wait_for_end(&self, limit: Option<Duration>) -> Error {
         match self.reply(limit) {
             Ok((reply, _)) => explain(reply),
             Err(error) => error,
@@ -224,13 +269,19 @@ impl Running {
     /// Si el proceso ya no escucha, lo que interesa es lo que dijo antes de irse.
     fn send(&self, request: &Request, files: &[BorrowedFd<'_>]) -> Result<()> {
         match self.control.send(request, files) {
-            Err(ControlError::Io(_)) => Err(explain(self.reply(LAST_WORDS)?.0)),
+            Err(ControlError::Io(_)) => Err(explain(self.reply(Some(LAST_WORDS))?.0)),
             other => Ok(other?),
         }
     }
 
-    fn reply(&self, limit: Duration) -> Result<(Reply, Vec<OwnedFd>)> {
-        self.control.receive(Some(limit))?.ok_or(Error::Vanished)
+    fn reply(&self, limit: Option<Duration>) -> Result<(Reply, Vec<OwnedFd>)> {
+        match self.control.receive(limit) {
+            Ok(Some(reply)) => Ok(reply),
+            // Ha cortado, así que ya no sirve de nada: se puede acabar con él para saber por qué.
+            Ok(None) | Err(ControlError::Io(_)) if self.process.end() => Err(Error::Forbidden),
+            Ok(None) => Err(Error::Vanished),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 

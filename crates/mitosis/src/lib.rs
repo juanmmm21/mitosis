@@ -17,7 +17,7 @@ use mt_vm::VsockPorts;
 pub const MACHINE_COMMAND: &str = "machine";
 
 /// Los puertos por los que se habla con el agente.
-pub const AGENT_CHANNEL: VsockPorts = VsockPorts {
+pub(crate) const AGENT_CHANNEL: VsockPorts = VsockPorts {
     agent: AGENT_PORT,
     ready: READY_PORT,
 };
