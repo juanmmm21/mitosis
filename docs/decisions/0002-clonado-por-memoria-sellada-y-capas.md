@@ -1,0 +1,62 @@
+# ADR 0002: clonar es sellar la memoria y apilar capas de disco
+
+Fecha: 2026-12-24 · Estado: aceptado
+
+## Contexto
+
+El clonado tiene que costar milisegundos y no multiplicar la memoria. Tres caminos:
+
+1. **`fork(2)` del proceso de la máquina.** El kernel da copy-on-write gratis, pero los descriptores
+   de KVM quedan atados al espacio de memoria original y solo sobrevive un hilo. Hay que rehacer la
+   máquina en el hijo igualmente, y desde un proceso en un estado delicado.
+2. **Volcar la memoria a un fichero** y que los clones la mapeen privada. Funciona, pero congelar
+   cuesta copiar toda la RAM.
+3. **Que la RAM viva desde el principio en un `memfd`** y congelar sea sellarlo.
+
+## Decisión
+
+El camino 3.
+
+- La RAM de una máquina que arranca de cero es un `memfd` mapeado compartido.
+- **Congelar**: parar las vCPU, vaciar las colas de los dispositivos, guardar el estado de CPU y
+  dispositivos, destruir la máquina, soltar el mapa y sellar el `memfd` contra escritura. El resultado
+  es una **plantilla** inmutable. El kernel rechaza el sello si queda un mapa escribible, así que un
+  error nuestro no puede dejar una plantilla que cambie.
+- **La máquina original no sobrevive**: quien quiera seguir con ella saca un clon.
+- **Clonar**: proceso nuevo, `memfd` mapeado `MAP_PRIVATE | MAP_NORESERVE`, máquina KVM nueva y
+  estado restaurado. Solo ocupa memoria lo que el clon escribe.
+- **Clonar un clon**: su RAM es plantilla más páginas privadas, así que congelarlo sí copia: se
+  escribe un `memfd` nuevo completo. Se empieza por esta versión simple; guardar solo diferencias
+  queda para cuando las medidas lo pidan.
+- **Disco**: una imagen base de solo lectura y capas encima. Congelar cierra la capa actual y cada
+  clon abre una vacía. La capa va por bloques de 4 KiB con un mapa de qué bloque está dentro. No se
+  usan reflinks porque ext4 no los tiene.
+- Memoria y disco se congelan en el mismo instante, con las colas vacías: la caché de páginas del
+  invitado y su disco siempre cuadran.
+- Un **supervisor** guarda los descriptores de las plantillas y se los pasa a cada proceso por un
+  socket Unix. Una plantilla vive mientras viva el supervisor; guardarla en disco no entra en v1.
+
+## Lo que un clon no puede compartir
+
+Dos clones despiertan con el mismo generador aleatorio, el mismo reloj y las mismas conexiones.
+Antes de darle trabajo a un clon, el agente invitado mezcla entropía nueva y fuerza la resiembra del
+kernel, pone la hora y recibe su identidad. El supervisor no lo da por listo hasta que lo confirma.
+Los programas que ya estaban en marcha con su propio generador sembrado no se arreglan así: **una
+plantilla no debe llevar dentro procesos con claves ni sesiones abiertas**.
+
+## Comprobado antes de decidir
+
+En el PC de desarrollo (Ryzen 7 7700X, kernel 7.0), con un `memfd` de 512 MiB escrito entero y sin KVM:
+
+- el sello se rechaza con `EBUSY` si queda un mapa compartido escribible, y se acepta al soltarlo;
+- sellar cuesta 3,3 ms y crear 20 mapas privados, 0,08 ms;
+- 20 mapas que escriben 10 MiB cada uno ocupan 200 MiB, no 10 GiB, y no se ven entre sí;
+- sobre el `memfd` sellado ya no se puede crear un mapa compartido escribible.
+
+Falta comprobarlo con vCPU de verdad: es la Fase 3.
+
+## Consecuencias
+
+- El límite real no es clonar, sino lo que ensucia cada clon. El supervisor mide la memoria privada
+  y no saca otro clon si no cabe; cada familia va en un cgroup con tope.
+- Sin páginas grandes en v1: con ellas, un byte escrito copiaría 2 MiB.
