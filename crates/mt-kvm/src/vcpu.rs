@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
 use crate::sys::{
-    self, CpuidEntry, CpuidHeader, CpuidTable, MsrEntry, MsrsHeader, OneMsr, Regs, RunHeader,
+    self, CpuidEntry, CpuidHeader, CpuidTable, MsrEntry, MsrTable, MsrsHeader, Regs, RunHeader,
     RunIo, RunMmio, SpecialRegs,
 };
 use crate::vm::VmShared;
@@ -133,11 +133,29 @@ fn install_kick_handler() -> Result<()> {
     })
 }
 
+/// Quien llama garantiza que no hay más entradas de las que caben.
+fn msr_table(entries: impl ExactSizeIterator<Item = MsrEntry>) -> Box<MsrTable> {
+    let mut table = Box::new(MsrTable {
+        header: MsrsHeader {
+            count: entries.len().min(sys::MAX_MSR_ENTRIES) as u32,
+            padding: 0,
+        },
+        entries: [MsrEntry::default(); sys::MAX_MSR_ENTRIES],
+    });
+    for (slot, entry) in table.entries.iter_mut().zip(entries) {
+        *slot = entry;
+    }
+    table
+}
+
 #[derive(Debug)]
 pub struct Vcpu {
     fd: OwnedFd,
     area: Arc<RunArea>,
-    _vm: Arc<VmShared>,
+    vm: Arc<VmShared>,
+    cpuid: Vec<CpuidEntry>,
+    /// La última salida no dejó nada a medias dentro de KVM.
+    settled: bool,
 }
 
 impl Vcpu {
@@ -166,7 +184,13 @@ impl Vcpu {
             len: run_size,
             runner: AtomicI32::new(0),
         });
-        Ok(Self { fd, area, _vm: vm })
+        Ok(Self {
+            fd,
+            area,
+            vm,
+            cpuid: Vec::new(),
+            settled: true,
+        })
     }
 
     #[must_use]
@@ -221,44 +245,72 @@ impl Vcpu {
                 "KVM_SET_CPUID2",
             )
         }?;
+        self.cpuid = entries.to_vec();
         Ok(())
     }
 
     pub fn set_msr(&mut self, index: u32, data: u64) -> Result<()> {
-        let request = OneMsr {
-            header: MsrsHeader {
-                count: 1,
-                padding: 0,
-            },
-            entry: MsrEntry {
-                index,
-                reserved: 0,
-                data,
-            },
-        };
-        // SAFETY: la cabecera anuncia una entrada, que va detrás.
-        let written = unsafe {
-            ioctl(
-                self.raw(),
-                sys::SET_MSRS,
-                (&raw const request) as u64,
-                "KVM_SET_MSRS",
-            )
-        }?;
-        if written == 1 {
-            Ok(())
-        } else {
-            Err(Error::MsrRejected(index))
+        self.set_msrs(&[MsrEntry {
+            index,
+            reserved: 0,
+            data,
+        }])
+    }
+
+    pub(crate) fn set_msrs(&mut self, entries: &[MsrEntry]) -> Result<()> {
+        for chunk in entries.chunks(sys::MAX_MSR_ENTRIES) {
+            let table = msr_table(chunk.iter().copied());
+            // SAFETY: la cabecera anuncia justo las entradas que lleva detrás.
+            let written = unsafe {
+                ioctl(
+                    self.raw(),
+                    sys::SET_MSRS,
+                    (&raw const *table) as u64,
+                    "KVM_SET_MSRS",
+                )
+            }? as usize;
+            if let Some(rejected) = chunk.get(written) {
+                return Err(Error::MsrRejected(rejected.index));
+            }
         }
+        Ok(())
+    }
+
+    /// Lee los MSR pedidos y se salta los que esta CPU virtual no tiene.
+    pub(crate) fn msrs(&self, indices: &[u32]) -> Result<Vec<MsrEntry>> {
+        let mut found = Vec::with_capacity(indices.len());
+        let mut pending = indices;
+        while !pending.is_empty() {
+            let chunk = &pending[..pending.len().min(sys::MAX_MSR_ENTRIES)];
+            let mut table = msr_table(chunk.iter().map(|&index| MsrEntry {
+                index,
+                ..MsrEntry::default()
+            }));
+            // SAFETY: la cabecera anuncia justo las entradas que lleva detrás.
+            let read = unsafe {
+                ioctl(
+                    self.raw(),
+                    sys::GET_MSRS,
+                    (&raw mut *table) as u64,
+                    "KVM_GET_MSRS",
+                )
+            }? as usize;
+            let read = read.min(chunk.len());
+            found.extend_from_slice(&table.entries[..read]);
+            // KVM se para en el primero que no puede leer.
+            pending = &pending[(read + 1).min(chunk.len())..];
+        }
+        Ok(found)
     }
 
     /// Ejecuta el invitado hasta que necesite algo del anfitrión.
     pub fn run(&mut self) -> Result<Exit<'_>> {
+        self.settled = false;
         // SAFETY: `gettid` no tiene requisitos.
         self.area
             .runner
             .store(unsafe { libc::gettid() }, Ordering::SeqCst);
-        // SAFETY: sin argumento; la memoria del invitado sigue viva por `_vm`.
+        // SAFETY: sin argumento; la memoria del invitado sigue viva por `vm`.
         let result = unsafe { libc::ioctl(self.raw(), sys::RUN as libc::Ioctl, 0) };
         let failure = (result < 0).then(io::Error::last_os_error);
         self.area.runner.store(0, Ordering::SeqCst);
@@ -267,6 +319,8 @@ impl Vcpu {
             return match source.raw_os_error() {
                 Some(libc::EINTR | libc::EAGAIN) => {
                     self.area.immediate_exit().store(0, Ordering::SeqCst);
+                    // KVM termina el acceso anterior antes de mirar si tiene que parar.
+                    self.settled = true;
                     Ok(Exit::Interrupted)
                 }
                 _ => Err(Error::Os {
@@ -348,7 +402,19 @@ impl Vcpu {
         Ok(unsafe { std::slice::from_raw_parts_mut(self.area.base.as_ptr().add(offset), len) })
     }
 
-    fn raw(&self) -> i32 {
+    pub(crate) fn vm(&self) -> &Arc<VmShared> {
+        &self.vm
+    }
+
+    pub(crate) fn cpuid(&self) -> &[CpuidEntry] {
+        &self.cpuid
+    }
+
+    pub(crate) fn is_settled(&self) -> bool {
+        self.settled
+    }
+
+    pub(crate) fn raw(&self) -> i32 {
         self.fd.as_raw_fd()
     }
 }

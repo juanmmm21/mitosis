@@ -1,7 +1,9 @@
 use crate::error::{Error, Result};
 use crate::ioctl;
 use crate::memory::GuestMemory;
-use crate::sys::{self, CpuidEntry, CpuidHeader, CpuidTable, IrqLevel, MemoryRegion, PitConfig};
+use crate::sys::{
+    self, CpuidEntry, CpuidHeader, CpuidTable, IrqLevel, MemoryRegion, MsrIndexTable, PitConfig,
+};
 use crate::vcpu::Vcpu;
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -37,6 +39,7 @@ impl Kvm {
             (sys::CAP_PIT2, "an in-kernel timer"),
             (sys::CAP_EXT_CPUID, "cpuid configuration"),
             (sys::CAP_IMMEDIATE_EXIT, "immediate exit"),
+            (sys::CAP_XSAVE2, "vector state of any size"),
         ] {
             // SAFETY: el argumento es un entero.
             let present = unsafe {
@@ -81,6 +84,31 @@ impl Kvm {
             .ok_or(Error::TooManyCpuidEntries(count))
     }
 
+    /// Los MSR que forman el estado de una vCPU, en el orden en que hay que devolverlos.
+    fn msr_indices(&self) -> Result<Vec<u32>> {
+        let mut table = Box::new(MsrIndexTable {
+            count: sys::MAX_MSR_INDICES as u32,
+            indices: [0; sys::MAX_MSR_INDICES],
+        });
+        // SAFETY: la tabla tiene sitio para los índices que anuncia su cabecera.
+        unsafe {
+            ioctl(
+                self.fd(),
+                sys::GET_MSR_INDEX_LIST,
+                (&raw mut *table) as u64,
+                "KVM_GET_MSR_INDEX_LIST",
+            )
+        }?;
+        let mut indices: Vec<u32> = table
+            .indices
+            .into_iter()
+            .take(table.count as usize)
+            .collect();
+        // El plazo del temporizador se mide con el TSC: tiene que ir cuando ya esté puesto.
+        indices.sort_by_key(|&index| index == sys::MSR_TSC_DEADLINE);
+        Ok(indices)
+    }
+
     /// Crea una máquina con `memory` a partir de la dirección física 0.
     pub fn create_vm(&self, memory: Arc<GuestMemory>) -> Result<Vm> {
         // SAFETY: tipo de máquina 0, el normal en x86.
@@ -96,6 +124,18 @@ impl Kvm {
                 "KVM_GET_VCPU_MMAP_SIZE",
             )
         }?;
+        // SAFETY: el argumento es un entero.
+        let xsave_size = unsafe {
+            ioctl(
+                fd.as_raw_fd(),
+                sys::CHECK_EXTENSION,
+                sys::CAP_XSAVE2,
+                "KVM_CHECK_EXTENSION",
+            )
+        }? as usize;
+        if xsave_size < sys::XSAVE_MIN_SIZE {
+            return Err(Error::MissingCapability("vector state of any size"));
+        }
         let region = MemoryRegion {
             slot: 0,
             flags: 0,
@@ -107,6 +147,8 @@ impl Kvm {
             shared: Arc::new(VmShared {
                 fd,
                 _memory: memory,
+                xsave_size,
+                msr_indices: self.msr_indices()?,
             }),
             run_size: run_size as usize,
         };
@@ -134,6 +176,9 @@ impl Kvm {
 pub(crate) struct VmShared {
     fd: OwnedFd,
     _memory: Arc<GuestMemory>,
+    /// Bytes que KVM lee y escribe al mover el estado vectorial de una vCPU.
+    pub xsave_size: usize,
+    pub msr_indices: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -186,7 +231,11 @@ impl Vm {
         Vcpu::new(fd, self.run_size, Arc::clone(&self.shared))
     }
 
-    fn fd(&self) -> i32 {
+    pub(crate) fn owns(&self, vcpu: &Vcpu) -> bool {
+        Arc::ptr_eq(&self.shared, vcpu.vm())
+    }
+
+    pub(crate) fn fd(&self) -> i32 {
         self.shared.fd.as_raw_fd()
     }
 }

@@ -20,6 +20,10 @@ pub enum Error {
     TooManyCpuidEntries(usize),
     #[error("KVM rejected MSR {0:#x}")]
     MsrRejected(u32),
+    #[error("the vCPU has an unfinished exit, so its state cannot be saved")]
+    UnfinishedExit,
+    #[error("the saved state does not fit this machine: {0}")]
+    IncompatibleState(&'static str),
     #[error("KVM returned an inconsistent exit: {0}")]
     MalformedExit(&'static str),
 }

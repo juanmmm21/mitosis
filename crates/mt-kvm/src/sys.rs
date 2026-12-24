@@ -5,6 +5,9 @@ use std::mem::size_of;
 
 pub const API_VERSION: i32 = 12;
 pub const MAX_CPUID_ENTRIES: usize = 256;
+/// Tope de KVM para una sola llamada.
+pub(crate) const MAX_MSR_ENTRIES: usize = 256;
+pub(crate) const MAX_MSR_INDICES: usize = 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,7 +95,7 @@ pub struct CpuidEntry {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MsrEntry {
     pub index: u32,
     pub reserved: u32,
@@ -118,9 +121,56 @@ pub(crate) struct MsrsHeader {
 }
 
 #[repr(C)]
-pub(crate) struct OneMsr {
+pub(crate) struct MsrTable {
     pub header: MsrsHeader,
-    pub entry: MsrEntry,
+    pub entries: [MsrEntry; MAX_MSR_ENTRIES],
+}
+
+#[repr(C)]
+pub(crate) struct MsrIndexTable {
+    pub count: u32,
+    pub indices: [u32; MAX_MSR_INDICES],
+}
+
+// Estado que solo se guarda y se devuelve tal cual: basta con el tamaño.
+pub(crate) type LapicState = [u64; 128];
+pub(crate) type DebugRegs = [u64; 16];
+pub(crate) type ExtendedControlRegs = [u64; 49];
+pub(crate) type PitState = [u64; 14];
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IrqChip {
+    pub id: u32,
+    pub padding: u32,
+    pub state: [u64; 64],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VcpuEvents {
+    pub exception: [u8; 4],
+    pub exception_error_code: u32,
+    pub interrupt: [u8; 4],
+    pub nmi: [u8; 4],
+    pub sipi_vector: u32,
+    pub flags: u32,
+    pub smi: [u8; 4],
+    pub triple_fault_pending: u8,
+    pub reserved: [u8; 26],
+    pub exception_has_payload: u8,
+    pub exception_payload: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClockData {
+    pub clock: u64,
+    pub flags: u32,
+    pub padding: u32,
+    pub realtime: u64,
+    pub host_tsc: u64,
+    pub reserved: [u32; 4],
 }
 
 #[repr(C)]
@@ -195,6 +245,12 @@ pub(crate) const CAP_USER_MEMORY: u64 = 3;
 pub(crate) const CAP_EXT_CPUID: u64 = 7;
 pub(crate) const CAP_PIT2: u64 = 33;
 pub(crate) const CAP_IMMEDIATE_EXIT: u64 = 136;
+pub(crate) const CAP_XSAVE2: u64 = 208;
+
+pub(crate) const XSAVE_MIN_SIZE: usize = 4096;
+pub(crate) const MSR_TSC_DEADLINE: u32 = 0x6e0;
+pub(crate) const EVENTS_VALID_NMI_PENDING: u32 = 1;
+pub(crate) const IRQCHIP_IDS: [u32; 3] = [0, 1, 2];
 
 const WRITE: u64 = 1;
 const READ: u64 = 2;
@@ -205,6 +261,7 @@ const fn request(direction: u64, number: u64, size: usize) -> u64 {
 
 pub(crate) const GET_API_VERSION: u64 = request(0, 0x00, 0);
 pub(crate) const CREATE_VM: u64 = request(0, 0x01, 0);
+pub(crate) const GET_MSR_INDEX_LIST: u64 = request(READ | WRITE, 0x02, size_of::<u32>());
 pub(crate) const CHECK_EXTENSION: u64 = request(0, 0x03, 0);
 pub(crate) const GET_VCPU_MMAP_SIZE: u64 = request(0, 0x04, 0);
 pub(crate) const GET_SUPPORTED_CPUID: u64 = request(READ | WRITE, 0x05, size_of::<CpuidHeader>());
@@ -213,14 +270,34 @@ pub(crate) const SET_USER_MEMORY_REGION: u64 = request(WRITE, 0x46, size_of::<Me
 pub(crate) const SET_TSS_ADDR: u64 = request(0, 0x47, 0);
 pub(crate) const CREATE_IRQCHIP: u64 = request(0, 0x60, 0);
 pub(crate) const IRQ_LINE: u64 = request(WRITE, 0x61, size_of::<IrqLevel>());
+pub(crate) const GET_IRQCHIP: u64 = request(READ | WRITE, 0x62, size_of::<IrqChip>());
+// La cabecera del kernel la declara de lectura aunque escriba.
+pub(crate) const SET_IRQCHIP: u64 = request(READ, 0x63, size_of::<IrqChip>());
 pub(crate) const CREATE_PIT2: u64 = request(WRITE, 0x77, size_of::<PitConfig>());
+pub(crate) const SET_CLOCK: u64 = request(WRITE, 0x7b, size_of::<ClockData>());
+pub(crate) const GET_CLOCK: u64 = request(READ, 0x7c, size_of::<ClockData>());
+pub(crate) const GET_PIT2: u64 = request(READ, 0x9f, size_of::<PitState>());
+pub(crate) const SET_PIT2: u64 = request(WRITE, 0xa0, size_of::<PitState>());
 pub(crate) const RUN: u64 = request(0, 0x80, 0);
 pub(crate) const GET_REGS: u64 = request(READ, 0x81, size_of::<Regs>());
 pub(crate) const SET_REGS: u64 = request(WRITE, 0x82, size_of::<Regs>());
 pub(crate) const GET_SREGS: u64 = request(READ, 0x83, size_of::<SpecialRegs>());
 pub(crate) const SET_SREGS: u64 = request(WRITE, 0x84, size_of::<SpecialRegs>());
+pub(crate) const GET_MSRS: u64 = request(READ | WRITE, 0x88, size_of::<MsrsHeader>());
 pub(crate) const SET_MSRS: u64 = request(WRITE, 0x89, size_of::<MsrsHeader>());
+pub(crate) const GET_LAPIC: u64 = request(READ, 0x8e, size_of::<LapicState>());
+pub(crate) const SET_LAPIC: u64 = request(WRITE, 0x8f, size_of::<LapicState>());
 pub(crate) const SET_CPUID2: u64 = request(WRITE, 0x90, size_of::<CpuidHeader>());
+pub(crate) const GET_MP_STATE: u64 = request(READ, 0x98, size_of::<u32>());
+pub(crate) const SET_MP_STATE: u64 = request(WRITE, 0x99, size_of::<u32>());
+pub(crate) const GET_VCPU_EVENTS: u64 = request(READ, 0x9f, size_of::<VcpuEvents>());
+pub(crate) const SET_VCPU_EVENTS: u64 = request(WRITE, 0xa0, size_of::<VcpuEvents>());
+pub(crate) const GET_DEBUGREGS: u64 = request(READ, 0xa1, size_of::<DebugRegs>());
+pub(crate) const SET_DEBUGREGS: u64 = request(WRITE, 0xa2, size_of::<DebugRegs>());
+pub(crate) const SET_XSAVE: u64 = request(WRITE, 0xa5, XSAVE_MIN_SIZE);
+pub(crate) const GET_XCRS: u64 = request(READ, 0xa6, size_of::<ExtendedControlRegs>());
+pub(crate) const SET_XCRS: u64 = request(WRITE, 0xa7, size_of::<ExtendedControlRegs>());
+pub(crate) const GET_XSAVE2: u64 = request(READ, 0xcf, XSAVE_MIN_SIZE);
 
 #[cfg(test)]
 mod tests {
@@ -241,6 +318,13 @@ mod tests {
         assert_eq!(size_of::<MemoryRegion>(), 32);
         assert_eq!(size_of::<PitConfig>(), 64);
         assert_eq!(size_of::<IrqLevel>(), 8);
+        assert_eq!(size_of::<IrqChip>(), 520);
+        assert_eq!(size_of::<ClockData>(), 48);
+        assert_eq!(size_of::<PitState>(), 112);
+        assert_eq!(size_of::<LapicState>(), 1024);
+        assert_eq!(size_of::<VcpuEvents>(), 64);
+        assert_eq!(size_of::<DebugRegs>(), 128);
+        assert_eq!(size_of::<ExtendedControlRegs>(), 392);
     }
 
     #[test]
@@ -250,6 +334,12 @@ mod tests {
         assert_eq!(offset_of!(SpecialRegs, efer), 264);
         assert_eq!(offset_of!(SpecialRegs, interrupt_bitmap), 280);
         assert_eq!(offset_of!(CpuidTable, entries), 8);
+        assert_eq!(offset_of!(MsrTable, entries), 8);
+        assert_eq!(offset_of!(MsrIndexTable, indices), 4);
+        assert_eq!(offset_of!(IrqChip, state), 8);
+        assert_eq!(offset_of!(ClockData, flags), 8);
+        assert_eq!(offset_of!(VcpuEvents, flags), 20);
+        assert_eq!(offset_of!(VcpuEvents, exception_payload), 56);
         assert_eq!(offset_of!(RunHeader, immediate_exit), 1);
         assert_eq!(offset_of!(RunHeader, exit_reason), 8);
         assert_eq!(offset_of!(RunHeader, cr8), 16);
@@ -279,5 +369,25 @@ mod tests {
         assert_eq!(SET_SREGS, 0x4138_ae84);
         assert_eq!(SET_MSRS, 0x4008_ae89);
         assert_eq!(SET_CPUID2, 0x4008_ae90);
+        assert_eq!(GET_MSR_INDEX_LIST, 0xc004_ae02);
+        assert_eq!(GET_MSRS, 0xc008_ae88);
+        assert_eq!(GET_IRQCHIP, 0xc208_ae62);
+        assert_eq!(SET_IRQCHIP, 0x8208_ae63);
+        assert_eq!(SET_CLOCK, 0x4030_ae7b);
+        assert_eq!(GET_CLOCK, 0x8030_ae7c);
+        assert_eq!(GET_PIT2, 0x8070_ae9f);
+        assert_eq!(SET_PIT2, 0x4070_aea0);
+        assert_eq!(GET_LAPIC, 0x8400_ae8e);
+        assert_eq!(SET_LAPIC, 0x4400_ae8f);
+        assert_eq!(GET_MP_STATE, 0x8004_ae98);
+        assert_eq!(SET_MP_STATE, 0x4004_ae99);
+        assert_eq!(GET_VCPU_EVENTS, 0x8040_ae9f);
+        assert_eq!(SET_VCPU_EVENTS, 0x4040_aea0);
+        assert_eq!(GET_DEBUGREGS, 0x8080_aea1);
+        assert_eq!(SET_DEBUGREGS, 0x4080_aea2);
+        assert_eq!(GET_XSAVE2, 0x9000_aecf);
+        assert_eq!(SET_XSAVE, 0x5000_aea5);
+        assert_eq!(GET_XCRS, 0x8188_aea6);
+        assert_eq!(SET_XCRS, 0x4188_aea7);
     }
 }

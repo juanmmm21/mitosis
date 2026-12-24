@@ -2,12 +2,14 @@
 
 mod error;
 mod memory;
+mod state;
 pub mod sys;
 mod vcpu;
 mod vm;
 
 pub use error::{Error, Result};
 pub use memory::{GuestMemory, PAGE_SIZE};
+pub use state::VmState;
 pub use vcpu::{Exit, Kicker, Vcpu};
 pub use vm::{Kvm, Vm};
 
