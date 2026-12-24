@@ -143,6 +143,6 @@ Estos tiempos son de otro momento que los de arriba: no valen para compararse co
 
 ## Consecuencias
 
-- El límite real no es clonar, sino lo que ensucia cada clon. El supervisor mide la memoria privada
-  y no saca otro clon si no cabe; cada familia va en un cgroup con tope.
+- El límite real no es clonar, sino lo que ensucia cada clon. El supervisor lleva la cuenta
+  y no saca otro clon si no cabe; cada familia va en un cgroup con tope (ADR 0004).
 - Sin páginas grandes en v1: con ellas, un byte escrito copiaría 2 MiB.

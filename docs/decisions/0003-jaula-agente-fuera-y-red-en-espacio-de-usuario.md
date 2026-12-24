@@ -51,7 +51,8 @@ leer, crear y reabrir ficheros, conectarse y mandar señales.
 
 **Lo que no cubre**: un fallo de KVM o del kernel en las llamadas permitidas, los canales laterales (ADR
 0001) y los descriptores que el programa que lance a mitosis deje heredar sin querer. Rust marca los suyos
-para que no se hereden, pero otro programa puede no hacerlo. El consumo de memoria y CPU lo limita el cgroup.
+para que no se hereden, pero otro programa puede no hacerlo. El consumo de memoria y CPU lo limita el
+cgroup (ADR 0004).
 
 ## Elegir ganador
 
