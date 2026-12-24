@@ -7,8 +7,12 @@ mod serial;
 #[cfg(test)]
 mod testing;
 pub mod virtio;
+mod vsock;
+mod waker;
 
 pub use block::Block;
 pub use overlay::{BLOCK_SIZE, Overlay};
 pub use ram::{BadAddress, GuestRam};
 pub use serial::Serial;
+pub use vsock::{Connector, Interest, Vsock, VsockPorts};
+pub use waker::Waker;
