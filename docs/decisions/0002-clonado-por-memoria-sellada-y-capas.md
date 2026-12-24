@@ -107,6 +107,11 @@ En el PC de desarrollo (Ryzen 7 7700X, kernel 7.0), con un `memfd` de 512 MiB es
 Comprobado después con máquinas de verdad: cuatro clones de un Linux en marcha, corriendo a la vez, ven
 lo que había antes de congelar y nunca lo que escriben los otros, ni en memoria ni en disco.
 
+Y con una familia de cuatro generaciones que escribe a la vez en las mismas páginas y los mismos bloques,
+congelada a media escritura: revisado byte a byte lo que queda en cada plantilla, solo hay rastro de ella
+y de sus antepasados, tampoco en memoria ya liberada, y ninguna cambia por lo que hagan sus clones.
+Es aislamiento de contenido: no dice nada de canales laterales (ADR 0001).
+
 **Lo que aquella prueba no vio**, porque tenía el `memfd` escrito entero: cuando un clon lee o escribe
 una página que la plantilla nunca había usado, el kernel la reserva también en la plantilla, llena de
 ceros, aunque esté sellada. El contenido no cambia, pero la memoria nueva cuesta el doble la primera vez.
