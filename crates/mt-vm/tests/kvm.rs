@@ -411,6 +411,8 @@ impl Line {
 }
 
 /// Corre la máquina a trozos de `slice` mientras `work` habla con ella, congelándola en cada corte.
+/// Los trozos crecen mientras no conteste: cada corte obliga a repetir la orden entera, y en un equipo
+/// lento podría no caber nunca. Uno colgado tampoco contesta con trozos largos.
 /// Devuelve también cuántas veces lo hizo.
 fn freeze_during<T: Send + 'static>(
     mut machine: Machine<Console>,
@@ -423,13 +425,21 @@ fn freeze_during<T: Send + 'static>(
     let deadline = Instant::now() + Duration::from_secs(120);
     let work = thread::spawn(work);
     let mut times = 0;
+    let (mut last_answer, mut unanswered) = (*line.answered.lock().unwrap(), 0);
     while !work.is_finished() {
-        let silence = line.answered.lock().unwrap().elapsed();
+        let answer = *line.answered.lock().unwrap();
+        unanswered = if answer == last_answer {
+            unanswered + 1
+        } else {
+            0
+        };
+        last_answer = answer;
+        let silence = answer.elapsed();
         assert!(
             silence < SILENCE && Instant::now() < deadline,
             "not done after {times} freezes; last answer {silence:?} ago"
         );
-        let outcome = run_for(&mut machine, slice);
+        let outcome = run_for(&mut machine, slice * (1 + unanswered));
         assert_eq!(outcome.unwrap(), Outcome::Interrupted);
         machine = line.freeze_and_resume(machine);
         times += 1;
