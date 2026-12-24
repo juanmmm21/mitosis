@@ -1,0 +1,40 @@
+# ADR 0001: hipervisor propio sobre KVM, sin root y sin rust-vmm
+
+Fecha: 2026-12-24 · Estado: aceptado
+
+## Contexto
+
+Queremos arrancar un Linux en milisegundos y clonarlo en marcha. Firecracker y Cloud Hypervisor ya
+hacen buena parte; el valor de este proyecto está en construirlo entero y entenderlo, no en
+envolver uno de ellos. A la vez, tiene que servir de jaula en un PC de escritorio normal.
+
+## Decisión
+
+- **KVM pone la CPU virtual y la memoria; todo lo demás es nuestro**: carga del kernel, bucle de
+  vCPU, dispositivos, instantáneas y clonado.
+- **Sin crates de rust-vmm** (`kvm-ioctls`, `vm-memory`, `virtio-queue`, `linux-loader`...). Sí se
+  usa `libc` y crates generales (errores, CLI, serialización). Las estructuras de KVM se declaran a
+  mano con `repr(C)` y tests de tamaño y desplazamiento contra las cabeceras del sistema.
+- **x86_64 y anfitrión Linux.** Se desarrolla y se mide en AMD (SVM); Intel debería funcionar, pero
+  no se da por bueno sin probarlo. LAPIC, IOAPIC, PIT y reloj son los del kernel (`irqchip` de KVM).
+- **Arranque directo de un `vmlinux`** por el protocolo de 64 bits de Linux: sin BIOS, sin cargador,
+  sin PCI y sin ACPI. Los dispositivos virtio-mmio se anuncian en la línea de órdenes del kernel.
+- **Kernel invitado propio**: última LTS, con configuración mínima y sin módulos, compilado por un
+  script con la versión y el SHA-256 fijados.
+- **Una máquina, un proceso; un hilo por vCPU.** Código síncrono, sin `tokio`: el camino caliente
+  son `ioctl` y colas en memoria.
+- **Nada necesita root.** Basta con permiso sobre `/dev/kvm`.
+- **`unsafe` solo en `mt-kvm`** (ioctl, `mmap` y acceso a memoria del invitado), tras una interfaz
+  segura. En los demás crates, `forbid`.
+
+## Fuera de alcance
+
+Windows o macOS como invitado, GPU, migración entre equipos y aislar a usuarios que no se fían
+entre sí. Los clones comparten memoria física, así que pueden existir canales laterales entre ellos.
+
+## Consecuencias
+
+- Más trabajo y fallos difíciles de ver (una vCPU mal iniciada no dice nada). Por eso la consola
+  serie y el volcado de registros van en la primera fase, antes que cualquier dispositivo.
+- `qemu-system-x86_64` sirve como referencia: si el mismo kernel arranca allí y aquí no, el fallo
+  es nuestro.
