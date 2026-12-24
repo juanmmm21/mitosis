@@ -1,6 +1,7 @@
 use crate::error::{Error, Result};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU16, Ordering};
 
 pub const PAGE_SIZE: u64 = 4096;
 
@@ -85,6 +86,28 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Lectura atómica con orden de adquisición. `address` tiene que ser par.
+    pub fn load_u16(&self, address: u64) -> Result<u16> {
+        Ok(u16::from_le(self.atomic(address)?.load(Ordering::Acquire)))
+    }
+
+    /// Escritura atómica con orden de liberación. `address` tiene que ser par.
+    pub fn store_u16(&self, address: u64, value: u16) -> Result<()> {
+        self.atomic(address)?
+            .store(value.to_le(), Ordering::Release);
+        Ok(())
+    }
+
+    fn atomic(&self, address: u64) -> Result<&AtomicU16> {
+        let offset = self.check(address, 2)?;
+        if !offset.is_multiple_of(2) {
+            return Err(Error::OutOfBounds { address, len: 2 });
+        }
+        // SAFETY: rango dentro del mapa y alineado, porque el mapa empieza en una página. La
+        // referencia es a un atómico, que admite que el invitado lo cambie a la vez.
+        Ok(unsafe { AtomicU16::from_ptr(self.base.as_ptr().add(offset).cast()) })
+    }
+
     pub(crate) fn host_address(&self) -> u64 {
         self.base.as_ptr() as u64
     }
@@ -131,6 +154,16 @@ mod tests {
         assert!(memory.write(4095, b"ab").is_err());
         assert!(memory.write(u64::MAX, b"a").is_err());
         assert!(memory.read(u64::MAX - 1, &mut [0; 4]).is_err());
+    }
+
+    #[test]
+    fn atomic_accesses_need_an_even_address_inside() {
+        let memory = GuestMemory::new(4096).unwrap();
+        memory.store_u16(4094, 0x1234).unwrap();
+        assert_eq!(memory.load_u16(4094).unwrap(), 0x1234);
+        assert!(memory.load_u16(4095).is_err());
+        assert!(memory.load_u16(1).is_err());
+        assert!(memory.store_u16(4096, 0).is_err());
     }
 
     #[test]
