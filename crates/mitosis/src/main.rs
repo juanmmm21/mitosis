@@ -88,7 +88,11 @@ fn boot(
 
     let start = Instant::now();
     let mut machine = Machine::linux(
-        Config { memory, disk: None },
+        Config {
+            memory,
+            disk: None,
+            vsock: None,
+        },
         &kernel,
         &initramfs,
         &command_line,

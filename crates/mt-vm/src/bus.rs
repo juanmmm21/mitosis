@@ -99,6 +99,10 @@ impl Bus {
         }
     }
 
+    pub fn ram(&self) -> &Ram {
+        &self.ram
+    }
+
     /// Conecta un dispositivo y devuelve su línea de interrupción.
     pub fn attach<D: VirtioDevice + Send + 'static>(
         &mut self,

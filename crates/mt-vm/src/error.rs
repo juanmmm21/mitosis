@@ -24,6 +24,8 @@ pub enum Error {
         #[source]
         source: QueueError,
     },
+    #[error("waiting on the guest channel failed: {0}")]
+    Channel(#[source] io::Error),
     #[error("the vCPU stopped: {reason}\n{registers}")]
     Crashed {
         reason: String,

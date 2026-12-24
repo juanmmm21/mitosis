@@ -51,6 +51,7 @@ fn bare_config() -> Config {
     Config {
         memory: 4 * MIB,
         disk: None,
+        vsock: None,
     }
 }
 
@@ -136,6 +137,7 @@ fn boot_linux(disk: Option<Overlay>) -> String {
         Config {
             memory: 128 * MIB,
             disk,
+            vsock: None,
         },
         &input("MITOSIS_KERNEL"),
         &initramfs,

@@ -1,12 +1,14 @@
 use crate::boot;
-use crate::bus::{Bus, Ram};
+use crate::bus::{Bus, Ram, lock};
 use crate::dump::RegisterDump;
 use crate::error::{Error, Result};
 use mt_devices::virtio::Mmio;
-use mt_devices::{Block, Overlay, Serial};
+use mt_devices::{Block, Overlay, Serial, Vsock, Waker};
 use mt_kvm::{Exit, GuestMemory, Kicker, Kvm, Vcpu, Vm};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 const SERIAL_PORT: u16 = 0x3f8;
 const SERIAL_LAST_PORT: u16 = SERIAL_PORT + 7;
@@ -20,6 +22,8 @@ pub struct Config {
     pub memory: u64,
     /// Aparece en el invitado como `/dev/vda`.
     pub disk: Option<Overlay>,
+    /// Canal con el agente del invitado.
+    pub vsock: Option<Vsock>,
 }
 
 /// Cómo acabó una ejecución que no falló.
@@ -30,6 +34,33 @@ pub enum Outcome {
     Interrupted,
 }
 
+/// El vsock y lo que necesita el hilo que lo atiende.
+#[derive(Debug)]
+struct Channel {
+    device: Arc<Mutex<Mmio<Vsock>>>,
+    waker: Waker,
+    line: u32,
+}
+
+impl Channel {
+    /// Atiende el canal hasta que `stop` valga `true`.
+    fn serve(&self, vm: &Vm, ram: &Ram, stop: &AtomicBool) -> Result<()> {
+        while !stop.load(Ordering::Acquire) {
+            let (interrupt, interest) = lock(&self.device)
+                .service(|vsock, queues| vsock.service(queues, ram))
+                .map_err(|source| Error::Device {
+                    name: "vsock",
+                    source,
+                })?;
+            if interrupt {
+                vm.pulse_irq(self.line)?;
+            }
+            interest.wait(&self.waker).map_err(Error::Channel)?;
+        }
+        Ok(())
+    }
+}
+
 /// Una máquina de una sola vCPU.
 #[derive(Debug)]
 pub struct Machine<W> {
@@ -37,6 +68,7 @@ pub struct Machine<W> {
     vm: Vm,
     serial: Serial<W>,
     bus: Bus,
+    vsock: Option<Channel>,
 }
 
 impl<W: Write> Machine<W> {
@@ -85,12 +117,26 @@ impl<W: Write> Machine<W> {
             let disk = Mmio::new(Block::new(disk));
             bus.attach("disk", Arc::new(Mutex::new(disk)))?;
         }
+        let vsock = match config.vsock {
+            Some(vsock) => {
+                let waker = vsock.waker();
+                let device = Arc::new(Mutex::new(Mmio::new(vsock)));
+                let line = bus.attach("vsock", Arc::clone(&device))?;
+                Some(Channel {
+                    device,
+                    waker,
+                    line,
+                })
+            }
+            None => None,
+        };
         load(&mut vcpu, &memory, &bus)?;
         Ok(Self {
             vcpu,
             vm,
             serial: Serial::new(console),
             bus,
+            vsock,
         })
     }
 
@@ -101,81 +147,115 @@ impl<W: Write> Machine<W> {
 
     /// Ejecuta hasta que el invitado termine, falle o lo corte un [`Kicker`].
     pub fn run(&mut self) -> Result<Outcome> {
-        let reason = loop {
-            match self.vcpu.run()? {
-                Exit::PortWrite {
-                    port: port @ SERIAL_PORT..=SERIAL_LAST_PORT,
-                    size,
-                    data,
-                } => {
-                    let register = (port - SERIAL_PORT) as u8;
-                    for access in data.chunks_exact(size) {
-                        if self
-                            .serial
-                            .write(register, access[0])
-                            .map_err(Error::Console)?
-                        {
-                            self.vm.pulse_irq(SERIAL_IRQ)?;
-                        }
-                    }
+        let Self {
+            vcpu,
+            vm,
+            serial,
+            bus,
+            vsock,
+        } = self;
+        let Some(channel) = vsock else {
+            return run_vcpu(vcpu, vm, serial, bus);
+        };
+        let stop = AtomicBool::new(false);
+        let kicker = vcpu.kicker();
+        thread::scope(|scope| {
+            let (vm, ram, stop, channel) = (&*vm, bus.ram(), &stop, &*channel);
+            let worker = scope.spawn(move || {
+                let result = channel.serve(vm, ram, stop);
+                // Sin canal, la máquina no sirve: que `run` acabe y lo cuente.
+                if result.is_err() {
+                    kicker.kick();
                 }
-                Exit::PortRead {
-                    port: port @ SERIAL_PORT..=SERIAL_LAST_PORT,
-                    size,
-                    data,
-                } => {
-                    let register = (port - SERIAL_PORT) as u8;
-                    for access in data.chunks_exact_mut(size) {
-                        access.fill(0);
-                        access[0] = self.serial.read(register);
-                    }
-                }
-                Exit::PortWrite {
-                    port: KEYBOARD_COMMAND_PORT,
-                    data: [KEYBOARD_RESET],
-                    ..
-                } => {
-                    return Ok(Outcome::Finished);
-                }
-                // Cero dice «sin órdenes pendientes»; con unos, Linux esperaría antes de reiniciar.
-                Exit::PortRead {
-                    port: KEYBOARD_COMMAND_PORT,
-                    data,
-                    ..
-                } => data.fill(0),
-                Exit::MmioWrite { address, data } => {
-                    if let Some(line) = self.bus.write(address, data)? {
-                        self.vm.pulse_irq(line)?;
-                    }
-                }
-                Exit::MmioRead { address, data } => {
-                    if !self.bus.read(address, data) {
-                        data.fill(0xff);
-                    }
-                }
-                // Un bus sin nadie al otro lado: se ignora lo escrito y se leen unos.
-                Exit::PortWrite { .. } => {}
-                Exit::PortRead { data, .. } => data.fill(0xff),
-                Exit::Interrupted => return Ok(Outcome::Interrupted),
-                Exit::Halted => break "it halted with nothing to wake it up".to_owned(),
-                Exit::Shutdown => break "triple fault".to_owned(),
-                Exit::FailedEntry { reason } => {
-                    break format!("the processor refused the guest state ({reason:#x})");
-                }
-                Exit::InternalError { suberror } => break format!("KVM internal error {suberror}"),
-                Exit::Other(reason) => break format!("unhandled KVM exit {reason}"),
+                result
+            });
+            let outcome = run_vcpu(vcpu, vm, serial, bus);
+            stop.store(true, Ordering::Release);
+            channel.waker.wake();
+            match worker.join() {
+                Ok(served) => served.and(outcome),
+                Err(panic) => std::panic::resume_unwind(panic),
             }
-        };
-        let registers = RegisterDump {
-            regs: self.vcpu.regs()?,
-            special: self.vcpu.special_regs()?,
-        };
-        if registers.is_power_on_state() {
-            return Err(Error::CrashedWithoutTrace { reason });
-        }
-        Err(Error::Crashed {
-            reason,
-            registers: Box::new(registers),
         })
     }
+}
+
+fn run_vcpu<W: Write>(
+    vcpu: &mut Vcpu,
+    vm: &Vm,
+    serial: &mut Serial<W>,
+    bus: &Bus,
+) -> Result<Outcome> {
+    let reason = loop {
+        match vcpu.run()? {
+            Exit::PortWrite {
+                port: port @ SERIAL_PORT..=SERIAL_LAST_PORT,
+                size,
+                data,
+            } => {
+                let register = (port - SERIAL_PORT) as u8;
+                for access in data.chunks_exact(size) {
+                    if serial.write(register, access[0]).map_err(Error::Console)? {
+                        vm.pulse_irq(SERIAL_IRQ)?;
+                    }
+                }
+            }
+            Exit::PortRead {
+                port: port @ SERIAL_PORT..=SERIAL_LAST_PORT,
+                size,
+                data,
+            } => {
+                let register = (port - SERIAL_PORT) as u8;
+                for access in data.chunks_exact_mut(size) {
+                    access.fill(0);
+                    access[0] = serial.read(register);
+                }
+            }
+            Exit::PortWrite {
+                port: KEYBOARD_COMMAND_PORT,
+                data: [KEYBOARD_RESET],
+                ..
+            } => {
+                return Ok(Outcome::Finished);
+            }
+            // Cero dice «sin órdenes pendientes»; con unos, Linux esperaría antes de reiniciar.
+            Exit::PortRead {
+                port: KEYBOARD_COMMAND_PORT,
+                data,
+                ..
+            } => data.fill(0),
+            Exit::MmioWrite { address, data } => {
+                if let Some(line) = bus.write(address, data)? {
+                    vm.pulse_irq(line)?;
+                }
+            }
+            Exit::MmioRead { address, data } => {
+                if !bus.read(address, data) {
+                    data.fill(0xff);
+                }
+            }
+            // Un bus sin nadie al otro lado: se ignora lo escrito y se leen unos.
+            Exit::PortWrite { .. } => {}
+            Exit::PortRead { data, .. } => data.fill(0xff),
+            Exit::Interrupted => return Ok(Outcome::Interrupted),
+            Exit::Halted => break "it halted with nothing to wake it up".to_owned(),
+            Exit::Shutdown => break "triple fault".to_owned(),
+            Exit::FailedEntry { reason } => {
+                break format!("the processor refused the guest state ({reason:#x})");
+            }
+            Exit::InternalError { suberror } => break format!("KVM internal error {suberror}"),
+            Exit::Other(reason) => break format!("unhandled KVM exit {reason}"),
+        }
+    };
+    let registers = RegisterDump {
+        regs: vcpu.regs()?,
+        special: vcpu.special_regs()?,
+    };
+    if registers.is_power_on_state() {
+        return Err(Error::CrashedWithoutTrace { reason });
+    }
+    Err(Error::Crashed {
+        reason,
+        registers: Box::new(registers),
+    })
 }
