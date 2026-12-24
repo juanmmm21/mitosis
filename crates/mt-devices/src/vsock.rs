@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::ops::Bound;
 use std::os::fd::AsFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -311,25 +311,17 @@ impl Connection {
     }
 }
 
-#[derive(Debug)]
-enum Source {
-    Stream(Arc<UnixStream>),
-    Listener(Arc<UnixListener>),
-}
-
 /// Qué tiene que pasar fuera para que [`Vsock::service`] vuelva a tener trabajo.
 #[derive(Debug, Default)]
 pub struct Interest {
     unfinished: bool,
-    sources: Vec<(Source, PollFlags)>,
+    sources: Vec<(Arc<UnixStream>, PollFlags)>,
 }
 
 impl Interest {
     pub fn wait(&self, waker: &Waker) -> io::Result<()> {
-        let sources = self.sources.iter().map(|(source, events)| match source {
-            Source::Stream(stream) => (stream.as_fd(), *events),
-            Source::Listener(listener) => (listener.as_fd(), *events),
-        });
+        let sources = self.sources.iter();
+        let sources = sources.map(|(stream, events)| (stream.as_fd(), *events));
         waker.wait(sources, self.unfinished)
     }
 }
@@ -342,7 +334,6 @@ impl Interest {
 pub struct Vsock {
     ports: VsockPorts,
     waker: Waker,
-    listener: Option<Arc<UnixListener>>,
     incoming: Receiver<UnixStream>,
     guest_ready: bool,
     /// Por puerto del anfitrión, que es distinto en cada una.
@@ -405,11 +396,7 @@ impl Warning {
 }
 
 impl Vsock {
-    /// Además del [`Connector`], acepta conexiones de otros procesos por `listener`.
-    pub fn new(ports: VsockPorts, listener: Option<UnixListener>) -> io::Result<(Self, Connector)> {
-        if let Some(listener) = &listener {
-            listener.set_nonblocking(true)?;
-        }
+    pub fn new(ports: VsockPorts) -> io::Result<(Self, Connector)> {
         let waker = Waker::new()?;
         let (streams, incoming) = channel();
         let connector = Connector {
@@ -419,7 +406,6 @@ impl Vsock {
         let device = Self {
             ports,
             waker,
-            listener: listener.map(Arc::new),
             incoming,
             guest_ready: false,
             connections: BTreeMap::new(),
@@ -515,21 +501,8 @@ impl Vsock {
 
     fn accept(&mut self) {
         while self.is_accepting() {
-            let stream = match self.incoming.try_recv() {
-                Ok(stream) => stream,
-                Err(_) => match self.listener.as_ref().map(|listener| listener.accept()) {
-                    None => return,
-                    Some(Ok((stream, _))) => stream,
-                    Some(Err(error)) => match error.kind() {
-                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => continue,
-                        io::ErrorKind::WouldBlock => return,
-                        // Insistir sería dar vueltas en vacío; sin él, a quien llame se le rechaza.
-                        _ => {
-                            self.listener = None;
-                            return;
-                        }
-                    },
-                },
+            let Ok(stream) = self.incoming.try_recv() else {
+                return;
             };
             let Ok(connection) = Connection::new(stream) else {
                 continue;
@@ -672,11 +645,6 @@ impl Vsock {
 
     fn interest(&self, unfinished: bool, guest_can_receive: bool) -> Interest {
         let mut sources = Vec::new();
-        if self.is_accepting()
-            && let Some(listener) = &self.listener
-        {
-            sources.push((Source::Listener(Arc::clone(listener)), PollFlags::IN));
-        }
         for connection in self.connections.values() {
             let mut events = PollFlags::empty();
             if connection.wants_host_data() && connection.credit() > 0 && guest_can_receive {
@@ -688,7 +656,7 @@ impl Vsock {
             // `poll` avisa siempre de que han colgado: incluir una conexión sin nada pendiente la
             // haría girar en vacío.
             if !events.is_empty() || connection.is_stalled() {
-                sources.push((Source::Stream(Arc::clone(&connection.stream)), events));
+                sources.push((Arc::clone(&connection.stream), events));
             }
         }
         Interest {
@@ -786,7 +754,7 @@ mod tests {
     impl Guest {
         fn new() -> Self {
             let ram = Ram::new(0x4_0000);
-            let (device, connector) = Vsock::new(PORTS, None).unwrap();
+            let (device, connector) = Vsock::new(PORTS).unwrap();
             let mut rx = Driver::new(&ram, 0x1000, 16);
             let tx = Driver::new(&ram, 0x2000, 16);
             let mut events = Driver::new(&ram, 0x3000, 4);
@@ -817,7 +785,7 @@ mod tests {
             // Tiene los sockets abiertos, como el hilo del canal, que al congelar ya ha acabado.
             self.interest = Interest::default();
             let state = self.device.save();
-            let (device, connector) = Vsock::new(PORTS, None).unwrap();
+            let (device, connector) = Vsock::new(PORTS).unwrap();
             self.device = device.resume(state).unwrap();
             self.connector = connector;
         }
@@ -1045,7 +1013,7 @@ mod tests {
             guest.device.resets.push_back(refusal);
             guest.device.save()
         };
-        let resume = |state| Vsock::new(PORTS, None).unwrap().0.resume(state).map(|_| ());
+        let resume = |state| Vsock::new(PORTS).unwrap().0.resume(state).map(|_| ());
         assert_eq!(resume(saved()), Ok(()));
         let mut state = saved();
         state.resets[0].len = u32::MAX;

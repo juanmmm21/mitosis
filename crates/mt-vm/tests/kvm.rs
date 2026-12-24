@@ -4,8 +4,8 @@
 
 use mt_protocol::{AGENT_PORT, Client, ClientError, Command, ExitStatus, Output, READY_PORT};
 use mt_vm::{
-    Config, Connector, Error, Fresh, Image, Initramfs, Machine, Outcome, Overlay, Template, Vsock,
-    VsockPorts,
+    BlankLayer, Config, Connector, Error, Fresh, Host, Image, Initramfs, Machine, Outcome, Overlay,
+    Template, Vsock, VsockPorts,
 };
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
@@ -56,6 +56,14 @@ fn run_for(machine: &mut Machine<Console>, limit: Duration) -> Result<Outcome, E
     outcome
 }
 
+fn host() -> Host {
+    Host::open().unwrap()
+}
+
+fn blank() -> BlankLayer {
+    BlankLayer::new(tempfile::tempfile().unwrap()).unwrap()
+}
+
 fn bare_config() -> Config {
     Config {
         memory: 4 * MIB,
@@ -66,7 +74,7 @@ fn bare_config() -> Config {
 
 fn run_bare(code: &[u8]) -> (Result<Outcome, Error>, String) {
     let console = Console::default();
-    let machine = Machine::bare(bare_config(), code, console.clone()).unwrap();
+    let machine = Machine::bare(&host(), bare_config(), code, console.clone()).unwrap();
     let outcome = run(machine, Duration::from_millis(500));
     (outcome, console.text())
 }
@@ -122,7 +130,8 @@ fn a_stuck_guest_can_be_interrupted() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn a_kick_before_running_is_not_lost() {
-    let mut machine = Machine::bare(bare_config(), &[0xeb, 0xfe], Console::default()).unwrap();
+    let mut machine =
+        Machine::bare(&host(), bare_config(), &[0xeb, 0xfe], Console::default()).unwrap();
     machine.kicker().kick();
     assert_eq!(machine.run().unwrap(), Outcome::Interrupted);
 }
@@ -146,7 +155,7 @@ fn a_program_goes_on_where_it_was_after_freezing() {
         0x66, 0x0f, 0xd4, 0xc1, // paddq xmm0, xmm1
         0xeb, 0xf5, // jmp bucle
     ];
-    let mut machine = Machine::bare(bare_config(), &code, console.clone()).unwrap();
+    let mut machine = Machine::bare(&host(), bare_config(), &code, console.clone()).unwrap();
     let mut written = 0;
     for _ in 0..20 {
         let outcome = run_for(&mut machine, Duration::from_millis(20));
@@ -155,7 +164,8 @@ fn a_program_goes_on_where_it_was_after_freezing() {
         assert!(total > written, "the guest made no progress");
         written = total;
         let template = machine.freeze().unwrap();
-        machine = Machine::from_template(&template, Fresh::default(), console.clone()).unwrap();
+        machine =
+            Machine::from_template(&host(), &template, Fresh::default(), console.clone()).unwrap();
     }
     let bytes = console.0.lock().unwrap();
     let wrong = (0usize..).zip(bytes.iter()).find(|(n, b)| **b != *n as u8);
@@ -175,12 +185,13 @@ fn the_serial_port_keeps_its_registers_after_freezing() {
         0xee, // out dx, al
         0xeb, 0xf2, // jmp otra
     ];
-    let mut machine = Machine::bare(bare_config(), &code, Console::default()).unwrap();
+    let mut machine = Machine::bare(&host(), bare_config(), &code, Console::default()).unwrap();
     let outcome = run_for(&mut machine, Duration::from_millis(50));
     assert_eq!(outcome.unwrap(), Outcome::Interrupted);
     let console = Console::default();
     let template = machine.freeze().unwrap();
-    let mut machine = Machine::from_template(&template, Fresh::default(), console.clone()).unwrap();
+    let mut machine =
+        Machine::from_template(&host(), &template, Fresh::default(), console.clone()).unwrap();
     let outcome = run_for(&mut machine, Duration::from_millis(50));
     assert_eq!(outcome.unwrap(), Outcome::Interrupted);
     let text = console.text();
@@ -191,7 +202,7 @@ fn the_serial_port_keeps_its_registers_after_freezing() {
 #[ignore = "needs /dev/kvm"]
 fn a_machine_that_finished_cannot_be_frozen() {
     let code = [0xb0, 0xfe, 0xe6, 0x64]; // mov al, 0xfe; out 0x64, al
-    let mut machine = Machine::bare(bare_config(), &code, Console::default()).unwrap();
+    let mut machine = Machine::bare(&host(), bare_config(), &code, Console::default()).unwrap();
     let outcome = run_for(&mut machine, Duration::from_millis(500));
     assert_eq!(outcome.unwrap(), Outcome::Finished);
     assert!(matches!(
@@ -216,6 +227,7 @@ fn boot_linux(disk: Option<Overlay>) -> String {
         .unwrap();
     let console = Console::default();
     let machine = Machine::linux(
+        &host(),
         Config {
             memory: 128 * MIB,
             disk,
@@ -254,7 +266,7 @@ fn linux_reads_the_partition_table_of_its_disk() {
     let entry = [0, 0, 0, 0, 0x83, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0];
     base.write_all_at(&entry, 446).unwrap();
     base.write_all_at(&[0x55, 0xaa], 510).unwrap();
-    let layer = tempfile::tempfile().unwrap();
+    let layer = blank();
     let text = boot_linux(Some(
         Overlay::new(Image::new(base).unwrap(), layer).unwrap(),
     ));
@@ -272,7 +284,11 @@ fn linux_runs_from_the_base_image_without_changing_it() {
     let before = base.metadata().unwrap();
     let layer = tempfile::tempfile().unwrap();
     let text = boot_linux(Some(
-        Overlay::new(Image::new(base).unwrap(), layer.try_clone().unwrap()).unwrap(),
+        Overlay::new(
+            Image::new(base).unwrap(),
+            BlankLayer::new(layer.try_clone().unwrap()).unwrap(),
+        )
+        .unwrap(),
     ));
     assert!(text.contains("mitosis: init ready on disk"), "{text}");
     assert!(!text.contains("EXT4-fs error"), "{text}");
@@ -289,16 +305,17 @@ fn channel() -> (Vsock, Connector) {
         agent: AGENT_PORT,
         ready: READY_PORT,
     };
-    Vsock::new(ports, None).unwrap()
+    Vsock::new(ports).unwrap()
 }
 
 /// Una máquina con disco y canal; hay que ponerla en marcha para que el agente conteste.
 fn machine_with_agent() -> (Machine<Console>, Connector) {
     let base = std::fs::File::open(path("MITOSIS_DISK")).unwrap();
-    let disk = Overlay::new(Image::new(base).unwrap(), tempfile::tempfile().unwrap()).unwrap();
+    let disk = Overlay::new(Image::new(base).unwrap(), blank()).unwrap();
     let (vsock, connector) = channel();
     let initramfs = Initramfs::with_init(&input("MITOSIS_INIT")).unwrap();
     let machine = Machine::linux(
+        &host(),
         Config {
             memory: 128 * MIB,
             disk: Some(disk),
@@ -342,10 +359,10 @@ fn files_go_in_and_come_out() {
 fn clone_of(template: &Template) -> (Machine<Console>, Connector) {
     let (vsock, connector) = channel();
     let fresh = Fresh {
-        layer: Some(tempfile::tempfile().unwrap()),
+        layer: Some(blank()),
         vsock: Some(vsock),
     };
-    let machine = Machine::from_template(template, fresh, Console::default()).unwrap();
+    let machine = Machine::from_template(&host(), template, fresh, Console::default()).unwrap();
     (machine, connector)
 }
 
@@ -542,10 +559,10 @@ fn a_clone_needs_the_parts_its_template_had() {
     let template = machine.freeze().unwrap();
     let clone = |layer: bool, vsock: bool| {
         let fresh = Fresh {
-            layer: layer.then(|| tempfile::tempfile().unwrap()),
+            layer: layer.then(blank),
             vsock: vsock.then(|| channel().0),
         };
-        Machine::from_template(&template, fresh, Console::default()).map(|_| ())
+        Machine::from_template(&host(), &template, fresh, Console::default()).map(|_| ())
     };
     assert!(matches!(clone(true, false), Err(Error::PartMismatch(_))));
     assert!(matches!(clone(false, true), Err(Error::PartMismatch(_))));
@@ -556,15 +573,15 @@ fn a_clone_needs_the_parts_its_template_had() {
 #[ignore = "needs /dev/kvm"]
 fn a_template_takes_no_parts_it_did_not_have() {
     let code = [0xeb, 0xfe]; // jmp a sí mismo
-    let mut machine = Machine::bare(bare_config(), &code, Console::default()).unwrap();
+    let mut machine = Machine::bare(&host(), bare_config(), &code, Console::default()).unwrap();
     let outcome = run_for(&mut machine, Duration::from_millis(20));
     assert_eq!(outcome.unwrap(), Outcome::Interrupted);
     let template = machine.freeze().unwrap();
     let fresh = Fresh {
-        layer: Some(tempfile::tempfile().unwrap()),
+        layer: Some(blank()),
         vsock: None,
     };
-    let clone = Machine::from_template(&template, fresh, Console::default());
+    let clone = Machine::from_template(&host(), &template, fresh, Console::default());
     assert!(matches!(clone, Err(Error::PartMismatch(_))));
 }
 
@@ -572,7 +589,7 @@ fn a_template_takes_no_parts_it_did_not_have() {
 #[ignore = "needs /dev/kvm"]
 fn a_template_from_another_process_needs_exactly_its_files() {
     let code = [0xeb, 0xfe]; // jmp a sí mismo
-    let mut machine = Machine::bare(bare_config(), &code, Console::default()).unwrap();
+    let mut machine = Machine::bare(&host(), bare_config(), &code, Console::default()).unwrap();
     let outcome = run_for(&mut machine, Duration::from_millis(20));
     assert_eq!(outcome.unwrap(), Outcome::Interrupted);
     let template = machine.freeze().unwrap();
@@ -592,7 +609,7 @@ fn a_template_from_another_process_needs_exactly_its_files() {
 
     let received = import(&|_| {}).unwrap();
     let mut clone =
-        Machine::from_template(&received, Fresh::default(), Console::default()).unwrap();
+        Machine::from_template(&host(), &received, Fresh::default(), Console::default()).unwrap();
     let outcome = run_for(&mut clone, Duration::from_millis(20));
     assert_eq!(outcome.unwrap(), Outcome::Interrupted);
 }

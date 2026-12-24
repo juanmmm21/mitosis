@@ -205,6 +205,7 @@ pub(crate) fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mt_devices::BlankLayer;
     use mt_devices::Overlay;
     use mt_kvm::PAGE_SIZE;
 
@@ -214,7 +215,11 @@ mod tests {
         let mut bus = Bus::new(Ram(Arc::clone(&memory)));
         let base = tempfile::tempfile().unwrap();
         base.set_len(PAGE_SIZE).unwrap();
-        let disk = Overlay::new(Image::new(base).unwrap(), tempfile::tempfile().unwrap()).unwrap();
+        let disk = Overlay::new(
+            Image::new(base).unwrap(),
+            BlankLayer::new(tempfile::tempfile().unwrap()).unwrap(),
+        )
+        .unwrap();
         bus.attach(Device::Disk(Mmio::new(Block::new(disk))))
             .unwrap();
         // Lo que hace un controlador: aceptar virtio 1, configurar la cola y ponerse en marcha.

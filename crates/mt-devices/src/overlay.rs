@@ -1,4 +1,4 @@
-use rustix::fs::{OFlags, fcntl_getfl};
+use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io;
@@ -40,6 +40,26 @@ impl ImageState {
 pub struct Overlay {
     image: Image,
     layer: Layer,
+    /// El fichero de la capa sin permiso para escribirlo, para cuando se cierre.
+    read_only: File,
+}
+
+/// Fichero vacío para la capa de un disco, abierto dos veces: para usarla y para cerrarla. Lo segundo no
+/// se puede dejar para luego: el proceso de una máquina no puede abrir nada.
+#[derive(Debug)]
+pub struct BlankLayer {
+    pub writable: File,
+    pub read_only: File,
+}
+
+impl BlankLayer {
+    pub fn new(writable: File) -> io::Result<Self> {
+        let read_only = read_only(&writable)?;
+        Ok(Self {
+            writable,
+            read_only,
+        })
+    }
 }
 
 /// Guarda cada bloque en su misma posición, así que es un fichero disperso que solo ocupa lo escrito;
@@ -67,11 +87,13 @@ impl Layer {
 impl Image {
     /// `base` basta con que se pueda leer.
     pub fn new(base: File) -> io::Result<Self> {
-        let size = base.metadata()?.len();
+        let size = regular_size(&base)?.unwrap_or(0);
         if size == 0 || !size.is_multiple_of(BLOCK_SIZE) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("disk image size {size} is not a positive multiple of {BLOCK_SIZE}"),
+                format!(
+                    "a disk image is a file of whole {BLOCK_SIZE}-byte blocks, not of {size} bytes"
+                ),
             ));
         }
         Ok(Self {
@@ -109,14 +131,10 @@ impl Image {
         let Some(base) = files.next() else {
             return invalid("the disk image has no base");
         };
-        if !base.metadata()?.is_file() {
-            return invalid("the base of the disk image is not a regular file");
-        }
         let mut image = Self::new(base)?;
         let words = map_words(image.size)?;
         for (file, written) in files.zip(state.layers) {
-            let metadata = file.metadata()?;
-            if !metadata.is_file() || metadata.len() != image.size || written.len() != words {
+            if regular_size(&file)? != Some(image.size) || written.len() != words {
                 return invalid("a disk layer does not match its base");
             }
             image.layers.push(Arc::new(Layer { file, written }));
@@ -132,31 +150,39 @@ impl Image {
 }
 
 impl Overlay {
-    /// `layer` tiene que estar vacío.
-    pub fn new(image: Image, layer: File) -> io::Result<Self> {
-        if layer.metadata()?.len() != 0 {
+    pub fn new(image: Image, layer: BlankLayer) -> io::Result<Self> {
+        let BlankLayer {
+            writable,
+            read_only,
+        } = layer;
+        if regular_size(&writable)? != Some(0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the layer already has contents",
             ));
         }
-        layer.set_len(image.size)?;
+        writable.set_len(image.size)?;
         let words = map_words(image.size)?;
         Ok(Self {
             image,
             layer: Layer {
-                file: layer,
+                file: writable,
                 written: vec![0; words],
             },
+            read_only,
         })
     }
 
     /// Cierra la capa: el disco queda como imagen para otros. Si nadie escribió, no añade ninguna.
     pub fn freeze(self) -> io::Result<Image> {
-        let Self { mut image, layer } = self;
+        let Self {
+            mut image,
+            layer,
+            read_only,
+        } = self;
         if !layer.is_empty() {
             image.layers.push(Arc::new(Layer {
-                file: read_only(&layer.file)?,
+                file: read_only,
                 written: layer.written,
             }));
         }
@@ -227,6 +253,14 @@ impl Overlay {
     }
 }
 
+/// Cuánto mide un fichero normal; `None` si es otra cosa. No usa `metadata`, que por debajo acepta también
+/// rutas y por eso está prohibida en el proceso de una máquina.
+fn regular_size(file: &File) -> io::Result<Option<u64>> {
+    let status = fstat(file)?;
+    let is_regular = FileType::from_raw_mode(status.st_mode) == FileType::RegularFile;
+    Ok(is_regular.then_some(status.st_size as u64))
+}
+
 /// Palabras del mapa de bloques de un disco.
 fn map_words(size: u64) -> io::Result<usize> {
     let words = (size / BLOCK_SIZE).div_ceil(u64::from(u64::BITS));
@@ -259,8 +293,12 @@ mod tests {
         tempfile::tempfile().unwrap()
     }
 
+    fn blank() -> BlankLayer {
+        BlankLayer::new(empty()).unwrap()
+    }
+
     fn disk_with(contents: &[u8]) -> Overlay {
-        Overlay::new(Image::new(file_with(contents)).unwrap(), empty()).unwrap()
+        Overlay::new(Image::new(file_with(contents)).unwrap(), blank()).unwrap()
     }
 
     fn contents(disk: &Overlay) -> Vec<u8> {
@@ -274,7 +312,7 @@ mod tests {
         assert!(Image::new(empty()).is_err());
         assert!(Image::new(file_with(&[0; 5000])).is_err());
         let image = Image::new(file_with(&[0; 4096])).unwrap();
-        assert!(Overlay::new(image, file_with(b"x")).is_err());
+        assert!(Overlay::new(image, BlankLayer::new(file_with(b"x")).unwrap()).is_err());
     }
 
     #[test]
@@ -290,7 +328,7 @@ mod tests {
     fn a_layer_without_changes_is_not_kept() {
         let mut disk = disk_with(&[7; 8192]);
         for _ in 0..3 {
-            disk = Overlay::new(disk.freeze().unwrap(), empty()).unwrap();
+            disk = Overlay::new(disk.freeze().unwrap(), blank()).unwrap();
         }
         assert!(disk.image.layers.is_empty());
         disk.write_at(0, b"x").unwrap();
@@ -316,7 +354,7 @@ mod tests {
     #[test]
     fn an_image_that_does_not_add_up_is_refused() {
         let base = read_only(&file_with(&[7; 8192])).unwrap();
-        let mut disk = Overlay::new(Image::new(base).unwrap(), empty()).unwrap();
+        let mut disk = Overlay::new(Image::new(base).unwrap(), blank()).unwrap();
         disk.write_at(0, b"x").unwrap();
         let image = disk.freeze().unwrap();
         let (state, files) = sent(&image);
@@ -367,7 +405,7 @@ mod tests {
             let original: Vec<u8> = (0..17 * 4096u32).map(|n| (n / 7) as u8).collect();
             let base = file_with(&original);
             let image = Image::new(read_only(&base).unwrap()).unwrap();
-            let mut disks = vec![(Overlay::new(image, empty()).unwrap(), original.clone())];
+            let mut disks = vec![(Overlay::new(image, blank()).unwrap(), original.clone())];
             for (which, step) in steps {
                 let which = which.index(disks.len());
                 let limit = |offset: usize, len: usize| {
@@ -393,7 +431,7 @@ mod tests {
                         let (state, files) = sent(&disk.freeze().unwrap());
                         let image = Image::import(state, files).unwrap();
                         for _ in 0..2 {
-                            let clone = Overlay::new(image.clone(), empty()).unwrap();
+                            let clone = Overlay::new(image.clone(), blank()).unwrap();
                             disks.push((clone, model.clone()));
                         }
                     }

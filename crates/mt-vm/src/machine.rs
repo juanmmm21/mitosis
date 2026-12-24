@@ -4,9 +4,8 @@ use crate::dump::RegisterDump;
 use crate::error::{Error, Result};
 use crate::template::Template;
 use mt_devices::virtio::{Mmio, QueueError};
-use mt_devices::{Block, Overlay, Serial, Vsock, Waker};
-use mt_kvm::{Exit, GuestMemory, Kicker, Kvm, Vcpu, Vm};
-use std::fs::File;
+use mt_devices::{BlankLayer, Block, Overlay, Serial, Vsock, Waker};
+use mt_kvm::{Exit, GuestMemory, Kicker, Kvm, PageMap, Vcpu, Vm};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +17,22 @@ const SERIAL_IRQ: u32 = 4;
 /// Controlador de teclado: es por donde un PC sin ACPI se reinicia a sí mismo.
 const KEYBOARD_COMMAND_PORT: u16 = 0x64;
 const KEYBOARD_RESET: u8 = 0xfe;
+
+/// Lo que las máquinas usan del anfitrión, ya abierto: con esto en la mano, su proceso se puede encerrar.
+#[derive(Debug)]
+pub struct Host {
+    kvm: Kvm,
+    pages: PageMap,
+}
+
+impl Host {
+    pub fn open() -> Result<Self> {
+        Ok(Self {
+            kvm: Kvm::open()?,
+            pages: PageMap::open()?,
+        })
+    }
+}
 
 #[derive(Debug)]
 pub struct Config {
@@ -84,35 +99,37 @@ pub struct Machine<W> {
 /// Lo que un clon no comparte con nadie. Lleva justo lo que tuviera la máquina original.
 #[derive(Debug, Default)]
 pub struct Fresh {
-    /// Fichero vacío para lo que escriba en el disco.
-    pub layer: Option<File>,
+    /// Para lo que escriba en el disco.
+    pub layer: Option<BlankLayer>,
     pub vsock: Option<Vsock>,
 }
 
 impl<W: Write> Machine<W> {
     /// Arranca un `vmlinux` con su initramfs.
     pub fn linux(
+        host: &Host,
         config: Config,
         kernel: &[u8],
         initramfs: &[u8],
         command_line: &str,
         console: W,
     ) -> Result<Self> {
-        Self::build(config, console, |vcpu, memory, bus| {
+        Self::build(host, config, console, |vcpu, memory, bus| {
             let command_line = format!("{command_line}{}", bus.kernel_parameters());
             boot::prepare_linux(vcpu, memory, kernel, initramfs, &command_line)
         })
     }
 
     /// Ejecuta código suelto de 64 bits cargado en 1 MiB, sin sistema operativo.
-    pub fn bare(config: Config, code: &[u8], console: W) -> Result<Self> {
-        Self::build(config, console, |vcpu, memory, _| {
+    pub fn bare(host: &Host, config: Config, code: &[u8], console: W) -> Result<Self> {
+        Self::build(host, config, console, |vcpu, memory, _| {
             memory.write(boot::HIGH_MEMORY, code)?;
             boot::enter_long_mode(vcpu, memory, boot::HIGH_MEMORY, 0)
         })
     }
 
     fn build(
+        host: &Host,
         config: Config,
         console: W,
         load: impl FnOnce(&mut Vcpu, &GuestMemory, &Bus) -> Result<()>,
@@ -120,9 +137,8 @@ impl<W: Write> Machine<W> {
         let size = config.memory;
         boot::check_memory(size)?;
         let memory = Arc::new(GuestMemory::new(size)?);
-        let kvm = Kvm::open()?;
-        let (vm, mut vcpu) = create(&kvm, &memory)?;
-        vcpu.set_cpuid(&boot::single_cpu(kvm.supported_cpuid()?))?;
+        let (vm, mut vcpu) = create(&host.kvm, &memory)?;
+        vcpu.set_cpuid(&boot::single_cpu(host.kvm.supported_cpuid()?))?;
         let mut bus = Bus::new(Ram(Arc::clone(&memory)));
         if let Some(disk) = config.disk {
             bus.attach(Device::Disk(Mmio::new(Block::new(disk))))?;
@@ -171,14 +187,19 @@ impl<W: Write> Machine<W> {
 
     /// Pone en marcha una máquina que sigue donde se congeló `template`, sin que el invitado note el
     /// tiempo que ha pasado.
-    pub fn from_template(template: &Template, fresh: Fresh, console: W) -> Result<Self> {
+    pub fn from_template(
+        host: &Host,
+        template: &Template,
+        fresh: Fresh,
+        console: W,
+    ) -> Result<Self> {
         const DISK: &str = "disk layer";
         const CHANNEL: &str = "channel";
         let Fresh {
             mut layer,
             mut vsock,
         } = fresh;
-        let memory = Ram(Arc::new(template.memory.fork()?));
+        let memory = Ram(Arc::new(template.memory.fork(&host.pages)?));
         let mut bus = Bus::new(memory.clone());
         let mut channel = None;
         for device in template.devices.iter().cloned() {
@@ -206,7 +227,7 @@ impl<W: Write> Machine<W> {
         if vsock.is_some() {
             return Err(Error::PartMismatch(CHANNEL));
         }
-        let (vm, mut vcpu) = create(&Kvm::open()?, &memory.0)?;
+        let (vm, mut vcpu) = create(&host.kvm, &memory.0)?;
         vm.restore(&mut vcpu, &template.vm)?;
         Ok(Self {
             vcpu,

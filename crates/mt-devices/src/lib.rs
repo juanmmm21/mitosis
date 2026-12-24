@@ -11,7 +11,7 @@ mod vsock;
 mod waker;
 
 pub use block::Block;
-pub use overlay::{BLOCK_SIZE, Image, ImageState, Overlay};
+pub use overlay::{BLOCK_SIZE, BlankLayer, Image, ImageState, Overlay};
 pub use ram::{BadAddress, GuestRam};
 pub use serial::{Serial, SerialState};
 pub use vsock::{Connector, Interest, Vsock, VsockPorts, VsockState};
