@@ -42,6 +42,11 @@ impl Block {
         }
     }
 
+    #[must_use]
+    pub fn into_disk(self) -> Overlay {
+        self.disk
+    }
+
     /// Atiende una petición y devuelve los bytes escritos en ella.
     fn serve(&mut self, chain: &Chain, ram: &dyn GuestRam) -> Result<u32, QueueError> {
         let mut header = [0; HEADER_SIZE as usize];
@@ -167,6 +172,10 @@ impl VirtioDevice for Block {
             interrupt |= queue.complete(ram, &chain, written)?;
         }
         Ok(interrupt)
+    }
+
+    fn drain(&mut self, queues: &mut [Queue], ram: &dyn GuestRam) -> Result<bool, QueueError> {
+        self.notify(0, queues, ram)
     }
 
     /// Lo escrito se queda: reiniciar el controlador no es cambiar de disco.

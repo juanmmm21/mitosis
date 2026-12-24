@@ -14,5 +14,5 @@ pub use block::Block;
 pub use overlay::{BLOCK_SIZE, Overlay};
 pub use ram::{BadAddress, GuestRam};
 pub use serial::{Serial, SerialState};
-pub use vsock::{Connector, Interest, Vsock, VsockPorts};
+pub use vsock::{Connector, Interest, Vsock, VsockPorts, VsockState};
 pub use waker::Waker;

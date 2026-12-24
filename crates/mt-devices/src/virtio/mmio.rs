@@ -51,6 +51,9 @@ pub trait VirtioDevice {
         queues: &mut [Queue],
         ram: &dyn GuestRam,
     ) -> Result<bool, QueueError>;
+    /// Deja acabado lo que el controlador ya haya pedido, antes de congelar la máquina. Devuelve si
+    /// hay que interrumpirle.
+    fn drain(&mut self, queues: &mut [Queue], ram: &dyn GuestRam) -> Result<bool, QueueError>;
     fn reset(&mut self);
 }
 
@@ -58,6 +61,12 @@ pub trait VirtioDevice {
 #[derive(Debug)]
 pub struct Mmio<D> {
     device: D,
+    state: MmioState,
+}
+
+/// Lo que el invitado ha dejado puesto en los registros y las colas, sin lo propio del dispositivo.
+#[derive(Clone, Debug)]
+pub struct MmioState {
     queues: Vec<Queue>,
     device_features_select: u32,
     driver_features_select: u32,
@@ -73,16 +82,54 @@ impl<D: VirtioDevice> Mmio<D> {
 
     pub fn new(device: D) -> Self {
         let queues = device.queue_sizes().iter().copied().map(Queue::new);
-        Self {
+        let state = MmioState {
             queues: queues.collect(),
-            device,
             device_features_select: 0,
             driver_features_select: 0,
             driver_features: 0,
             queue_select: 0,
             interrupt_status: 0,
             status: 0,
+        };
+        Self { device, state }
+    }
+
+    /// Pone `device` donde estaba el que dejó `state`. Se comprueba como si lo mandase el invitado,
+    /// porque puede venir de un proceso que él haya tomado.
+    pub fn restore(device: D, state: MmioState, ram: &dyn GuestRam) -> Result<Self, QueueError> {
+        let mmio = Self { device, state };
+        let sizes = mmio.state.queues.iter().map(|queue| &queue.max_size);
+        let fits = sizes.eq(mmio.device.queue_sizes())
+            && (mmio.state.status & STATUS_FEATURES_OK == 0 || mmio.accepts_features());
+        if !fits {
+            return Err(QueueError::ForeignState);
         }
+        for queue in mmio.state.queues.iter().filter(|queue| queue.ready) {
+            queue.check(ram)?;
+        }
+        Ok(mmio)
+    }
+
+    #[must_use]
+    pub fn save(&self) -> MmioState {
+        self.state.clone()
+    }
+
+    #[must_use]
+    pub fn device(&self) -> &D {
+        &self.device
+    }
+
+    #[must_use]
+    pub fn into_device(self) -> D {
+        self.device
+    }
+
+    /// Vacía las colas para congelar. Devuelve `true` si hay que lanzar la interrupción.
+    pub fn drain(&mut self, ram: &dyn GuestRam) -> Result<bool, QueueError> {
+        let (interrupt, ()) =
+            self.service(|device, queues| Ok((device.drain(queues, ram)?, ())))?;
+        Ok(interrupt)
     }
 
     pub fn read(&self, offset: u64, data: &mut [u8]) {
@@ -119,16 +166,16 @@ impl<D: VirtioDevice> Mmio<D> {
         &mut self,
         work: impl FnOnce(&mut D, &mut [Queue]) -> Result<(bool, T), QueueError>,
     ) -> Result<(bool, T), QueueError> {
-        if self.status & STATUS_DRIVER_OK == 0 {
+        if self.state.status & STATUS_DRIVER_OK == 0 {
             return Ok((false, T::default()));
         }
-        let (interrupt, value) = work(&mut self.device, &mut self.queues)?;
+        let (interrupt, value) = work(&mut self.device, &mut self.state.queues)?;
         Ok((self.raise(interrupt), value))
     }
 
     fn raise(&mut self, interrupt: bool) -> bool {
         if interrupt {
-            self.interrupt_status |= INTERRUPT_USED_BUFFER;
+            self.state.interrupt_status |= INTERRUPT_USED_BUFFER;
         }
         interrupt
     }
@@ -137,8 +184,13 @@ impl<D: VirtioDevice> Mmio<D> {
         self.device.features() | FEATURE_VERSION_1
     }
 
+    fn accepts_features(&self) -> bool {
+        self.state.driver_features & FEATURE_VERSION_1 != 0
+            && self.state.driver_features & !self.offered() == 0
+    }
+
     fn selected(&self) -> Option<&Queue> {
-        self.queues.get(self.queue_select as usize)
+        self.state.queues.get(self.state.queue_select as usize)
     }
 
     fn read_register(&self, offset: u64) -> u32 {
@@ -147,15 +199,15 @@ impl<D: VirtioDevice> Mmio<D> {
             register::VERSION => VERSION,
             register::DEVICE_ID => self.device.id(),
             register::VENDOR_ID => VENDOR,
-            register::DEVICE_FEATURES => match self.device_features_select {
+            register::DEVICE_FEATURES => match self.state.device_features_select {
                 0 => self.offered() as u32,
                 1 => (self.offered() >> 32) as u32,
                 _ => 0,
             },
             register::QUEUE_SIZE_MAX => self.selected().map_or(0, |q| u32::from(q.max_size)),
             register::QUEUE_READY => self.selected().map_or(0, |q| u32::from(q.ready)),
-            register::INTERRUPT_STATUS => self.interrupt_status,
-            register::STATUS => self.status,
+            register::INTERRUPT_STATUS => self.state.interrupt_status,
+            register::STATUS => self.state.status,
             // Longitud -1: la forma de decir que no hay regiones de memoria compartida.
             offset if register::SHARED_MEMORY.contains(&offset) => u32::MAX,
             _ => 0,
@@ -169,24 +221,24 @@ impl<D: VirtioDevice> Mmio<D> {
         ram: &dyn GuestRam,
     ) -> Result<bool, QueueError> {
         match offset {
-            register::DEVICE_FEATURES_SELECT => self.device_features_select = value,
-            register::DRIVER_FEATURES_SELECT => self.driver_features_select = value,
-            register::DRIVER_FEATURES if self.status & STATUS_FEATURES_OK == 0 => {
-                match self.driver_features_select {
-                    0 => set_low(&mut self.driver_features, value),
-                    1 => set_high(&mut self.driver_features, value),
+            register::DEVICE_FEATURES_SELECT => self.state.device_features_select = value,
+            register::DRIVER_FEATURES_SELECT => self.state.driver_features_select = value,
+            register::DRIVER_FEATURES if self.state.status & STATUS_FEATURES_OK == 0 => {
+                match self.state.driver_features_select {
+                    0 => set_low(&mut self.state.driver_features, value),
+                    1 => set_high(&mut self.state.driver_features, value),
                     _ => {}
                 }
             }
-            register::QUEUE_SELECT => self.queue_select = value,
-            register::QUEUE_NOTIFY if self.status & STATUS_DRIVER_OK != 0 => {
+            register::QUEUE_SELECT => self.state.queue_select = value,
+            register::QUEUE_NOTIFY if self.state.status & STATUS_DRIVER_OK != 0 => {
                 let queue = value as usize;
-                if self.queues.get(queue).is_some_and(Queue::is_ready) {
-                    let interrupt = self.device.notify(queue, &mut self.queues, ram)?;
+                if self.state.queues.get(queue).is_some_and(Queue::is_ready) {
+                    let interrupt = self.device.notify(queue, &mut self.state.queues, ram)?;
                     return Ok(self.raise(interrupt));
                 }
             }
-            register::INTERRUPT_ACK => self.interrupt_status &= !value,
+            register::INTERRUPT_ACK => self.state.interrupt_status &= !value,
             register::STATUS => self.write_status(value),
             _ => self.write_queue(offset, value, ram)?,
         }
@@ -196,22 +248,20 @@ impl<D: VirtioDevice> Mmio<D> {
     fn write_status(&mut self, value: u32) {
         if value == 0 {
             self.device.reset();
-            for queue in &mut self.queues {
+            for queue in &mut self.state.queues {
                 queue.reset();
             }
-            self.driver_features = 0;
-            self.interrupt_status = 0;
-            self.status = 0;
+            self.state.driver_features = 0;
+            self.state.interrupt_status = 0;
+            self.state.status = 0;
             return;
         }
         let mut status = value & STATUS_MASK;
-        let acceptable = self.driver_features & FEATURE_VERSION_1 != 0
-            && self.driver_features & !self.offered() == 0;
-        if !acceptable {
+        if !self.accepts_features() {
             // Es como se le dice que no: el controlador relee el estado y ve que falta el bit.
             status &= !(STATUS_FEATURES_OK | STATUS_DRIVER_OK);
         }
-        self.status = status;
+        self.state.status = status;
     }
 
     fn write_queue(
@@ -220,7 +270,7 @@ impl<D: VirtioDevice> Mmio<D> {
         value: u32,
         ram: &dyn GuestRam,
     ) -> Result<(), QueueError> {
-        let Some(queue) = self.queues.get_mut(self.queue_select as usize) else {
+        let Some(queue) = self.state.queues.get_mut(self.state.queue_select as usize) else {
             return Ok(());
         };
         if offset == register::QUEUE_READY {
@@ -301,6 +351,9 @@ mod tests {
             }
             Ok(interrupt)
         }
+        fn drain(&mut self, queues: &mut [Queue], ram: &dyn GuestRam) -> Result<bool, QueueError> {
+            Ok(self.notify(0, queues, ram)? | self.notify(1, queues, ram)?)
+        }
         fn reset(&mut self) {
             self.resets += 1;
         }
@@ -327,6 +380,23 @@ mod tests {
         get(mmio, register::STATUS) & STATUS_FEATURES_OK != 0
     }
 
+    /// Configura la cola 1 y devuelve el lado del invitado.
+    fn second_queue(mmio: &mut Mmio<Shout>, ram: &Ram) -> Driver {
+        let driver = Driver::new(ram, 0x1000, 4);
+        set(mmio, ram, register::QUEUE_SELECT, 1);
+        set(mmio, ram, register::QUEUE_SIZE, 4);
+        for (offset, address) in [
+            (register::QUEUE_DESCRIPTORS, driver.base),
+            (register::QUEUE_AVAILABLE, driver.available()),
+            (register::QUEUE_USED, driver.used()),
+        ] {
+            set(mmio, ram, offset, address as u32);
+            set(mmio, ram, offset + 4, 0);
+        }
+        set(mmio, ram, register::QUEUE_READY, 1);
+        driver
+    }
+
     #[test]
     fn a_driver_can_set_it_up_and_use_it() {
         let ram = Ram::new(0x10000);
@@ -337,19 +407,8 @@ mod tests {
         assert_eq!(get(&mmio, register::DEVICE_FEATURES), 1);
 
         assert!(negotiate(&mut mmio, &ram, 1 << 5, 1));
-        let mut driver = Driver::new(&ram, 0x1000, 4);
-        set(&mut mmio, &ram, register::QUEUE_SELECT, 1);
+        let mut driver = second_queue(&mut mmio, &ram);
         assert_eq!(get(&mmio, register::QUEUE_SIZE_MAX), 4);
-        set(&mut mmio, &ram, register::QUEUE_SIZE, 4);
-        for (offset, address) in [
-            (register::QUEUE_DESCRIPTORS, driver.base),
-            (register::QUEUE_AVAILABLE, driver.available()),
-            (register::QUEUE_USED, driver.used()),
-        ] {
-            set(&mut mmio, &ram, offset, address as u32);
-            set(&mut mmio, &ram, offset + 4, 0);
-        }
-        set(&mut mmio, &ram, register::QUEUE_READY, 1);
         assert_eq!(get(&mmio, register::QUEUE_READY), 1);
 
         ram.write(0x5000, b"hi").unwrap();
@@ -401,6 +460,50 @@ mod tests {
         assert_eq!(out, [5, 6, 0, 0]);
         mmio.read(u64::MAX, &mut out);
         assert_eq!(out, [0; 4]);
+    }
+
+    #[test]
+    fn a_restored_device_goes_on_where_the_drained_one_was() {
+        let ram = Ram::new(0x10000);
+        let mut mmio = Mmio::new(Shout::default());
+        negotiate(&mut mmio, &ram, 0, 1);
+        let mut driver = second_queue(&mut mmio, &ram);
+        set(&mut mmio, &ram, register::STATUS, 0xf);
+        ram.write(0x5000, b"hi").unwrap();
+        // Puesta en la cola y sin avisar: es lo que queda si la máquina se para justo entonces.
+        driver.add(&ram, &[(0x5000, 2)], &[(0x6000, 2)]);
+        assert!(mmio.drain(&ram).unwrap());
+        assert_eq!(driver.take_used(&ram), Some(2));
+
+        let mut mmio = Mmio::restore(Shout::default(), mmio.save(), &ram).unwrap();
+        assert_eq!(get(&mmio, register::INTERRUPT_STATUS), 1);
+        assert!(!set(&mut mmio, &ram, register::QUEUE_NOTIFY, 1), "twice");
+        ram.write(0x5000, b"yo").unwrap();
+        driver.add(&ram, &[(0x5000, 2)], &[(0x6000, 2)]);
+        assert!(set(&mut mmio, &ram, register::QUEUE_NOTIFY, 1));
+        assert_eq!(ram.bytes(0x6000, 2), b"YO");
+        assert_eq!(driver.take_used(&ram), Some(2));
+    }
+
+    #[test]
+    fn saved_state_that_does_not_fit_is_refused() {
+        let ram = Ram::new(0x10000);
+        let mut mmio = Mmio::new(Shout::default());
+        negotiate(&mut mmio, &ram, 0, 1);
+        second_queue(&mut mmio, &ram);
+        let restore = |state, ram: &Ram| Mmio::restore(Shout::default(), state, ram).map(|_| ());
+        assert_eq!(restore(mmio.save(), &ram), Ok(()));
+        let smaller = Ram::new(0x1000);
+        assert!(matches!(
+            restore(mmio.save(), &smaller),
+            Err(QueueError::Address(_))
+        ));
+        let mut features = mmio.save();
+        features.driver_features |= 1 << 6;
+        assert_eq!(restore(features, &ram), Err(QueueError::ForeignState));
+        let mut queues = mmio.save();
+        queues.queues.pop();
+        assert_eq!(restore(queues, &ram), Err(QueueError::ForeignState));
     }
 
     fn offsets() -> impl Strategy<Value = u64> {

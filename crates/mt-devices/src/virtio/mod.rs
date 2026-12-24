@@ -3,7 +3,7 @@
 mod mmio;
 mod queue;
 
-pub use mmio::{Mmio, VirtioDevice};
+pub use mmio::{Mmio, MmioState, VirtioDevice};
 pub use queue::{Buffers, Chain, Queue, QueueError};
 
 /// Dispositivo moderno, sin la compatibilidad con virtio 0.9.

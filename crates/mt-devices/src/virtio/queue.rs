@@ -30,6 +30,8 @@ pub enum QueueError {
     Order,
     #[error("descriptor chain longer than 4 GiB")]
     TooLong,
+    #[error("the saved state belongs to another kind of device")]
+    ForeignState,
     #[error("malformed request: {0}")]
     Request(&'static str),
 }
@@ -148,6 +150,15 @@ impl Queue {
 
     /// Da la cola por configurada. Desde aquí las direcciones ya no cambian.
     pub(crate) fn enable(&mut self, ram: &dyn GuestRam) -> Result<(), QueueError> {
+        self.check(ram)?;
+        self.next_available = 0;
+        self.next_used = 0;
+        self.ready = true;
+        Ok(())
+    }
+
+    /// Comprueba que los anillos caben en la memoria.
+    pub(crate) fn check(&self, ram: &dyn GuestRam) -> Result<(), QueueError> {
         if !self.size.is_power_of_two() || self.size > u32::from(self.max_size) {
             return Err(QueueError::Size(self.size));
         }
@@ -162,9 +173,6 @@ impl Queue {
             }
             ram.check(address, len)?;
         }
-        self.next_available = 0;
-        self.next_used = 0;
-        self.ready = true;
         Ok(())
     }
 
@@ -179,6 +187,11 @@ impl Queue {
             return Err(QueueError::TooManyAvailable(pending));
         }
         Ok(pending)
+    }
+
+    /// Peticiones que ha puesto el controlador desde que activó la cola, en 16 bits que dan la vuelta.
+    pub fn announced(&self, ram: &dyn GuestRam) -> Result<u16, QueueError> {
+        Ok(self.next_available.wrapping_add(self.pending(ram)?))
     }
 
     /// Saca la siguiente petición. Hay que devolverla con [`Queue::complete`] o [`Queue::put_back`].

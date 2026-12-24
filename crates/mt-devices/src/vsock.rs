@@ -37,6 +37,7 @@ const OP_CREDIT_UPDATE: u16 = 6;
 const OP_CREDIT_REQUEST: u16 = 7;
 const SHUTDOWN_RECEIVE: u32 = 1;
 const SHUTDOWN_SEND: u32 = 2;
+const EVENT_TRANSPORT_RESET: u32 = 0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Header {
@@ -340,7 +341,58 @@ pub struct Vsock {
     next_port: u32,
     last_served: u32,
     resets: VecDeque<Header>,
+    warning: Warning,
     payload: Vec<u8>,
+}
+
+/// Lo que tiene que saber otro [`Vsock`] para seguir hablando con el mismo invitado. Las conexiones
+/// no pasan: su otro extremo es de este proceso.
+#[derive(Clone, Debug)]
+pub struct VsockState {
+    guest_ready: bool,
+    next_port: u32,
+    resets: VecDeque<Header>,
+    warning: Warning,
+}
+
+/// Aviso al invitado de que sus conexiones se cortaron al congelar la máquina.
+///
+/// Al leerlo cierra todas las que tenga abiertas. Va por su propia cola, sin orden respecto a los
+/// datos, así que no se abre ninguna nueva hasta que conste que lo ha leído: la cerraría también.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Warning {
+    NotNeeded,
+    Unsent,
+    /// Al leerlo, el invitado devuelve el hueco y deja de haber puesto `announced`.
+    Unread {
+        announced: u16,
+    },
+}
+
+impl Warning {
+    /// Manda el aviso si falta y hay hueco. Devuelve si hay que interrumpir.
+    fn advance(&mut self, events: &mut Queue, ram: &dyn GuestRam) -> Result<bool, QueueError> {
+        match *self {
+            Self::NotNeeded => Ok(false),
+            Self::Unread { announced } => {
+                if events.announced(ram)? != announced {
+                    *self = Self::NotNeeded;
+                }
+                Ok(false)
+            }
+            Self::Unsent => {
+                let Some(chain) = events.pop(ram)? else {
+                    return Ok(false);
+                };
+                // Antes de entregarlo: el invitado puede leerlo y devolver el hueco al instante.
+                let announced = events.announced(ram)?;
+                let event = EVENT_TRANSPORT_RESET.to_le_bytes();
+                chain.writable.write(ram, 0, &event)?;
+                *self = Self::Unread { announced };
+                events.complete(ram, &chain, event.len() as u32)
+            }
+        }
+    }
 }
 
 impl Vsock {
@@ -365,9 +417,38 @@ impl Vsock {
             next_port: FIRST_HOST_PORT,
             last_served: 0,
             resets: VecDeque::new(),
+            warning: Warning::NotNeeded,
             payload: Vec::new(),
         };
         Ok((device, connector))
+    }
+
+    #[must_use]
+    pub fn save(&self) -> VsockState {
+        VsockState {
+            guest_ready: self.guest_ready,
+            // Se sigue contando donde iba: un paquete rezagado de una conexión muerta no puede
+            // caer en una nueva con el mismo puerto.
+            next_port: self.next_port,
+            resets: self.resets.clone(),
+            warning: if self.connections.is_empty() {
+                self.warning
+            } else {
+                Warning::Unsent
+            },
+        }
+    }
+
+    /// Sigue donde lo dejó otro. Hay que llamarlo antes de ponerlo en marcha.
+    #[must_use]
+    pub fn resume(self, state: VsockState) -> Self {
+        Self {
+            guest_ready: state.guest_ready,
+            next_port: state.next_port,
+            resets: state.resets,
+            warning: state.warning,
+            ..self
+        }
     }
 
     #[must_use]
@@ -381,11 +462,12 @@ impl Vsock {
         queues: &mut [Queue],
         ram: &dyn GuestRam,
     ) -> Result<(bool, Interest), QueueError> {
-        let [rx, tx, _events] = queues else {
+        let [rx, tx, events] = queues else {
             return Err(QueueError::Request("vsock has exactly three queues"));
         };
+        let mut interrupt = self.warning.advance(events, ram)?;
         self.accept();
-        let mut interrupt = self.receive(tx, ram)?;
+        interrupt |= self.receive(tx, ram)?;
         for connection in self.connections.values_mut() {
             connection.flush();
             connection.failed |= connection.is_stalled() && connection.host_hung_up();
@@ -403,9 +485,15 @@ impl Vsock {
         Ok((interrupt, self.interest(unfinished, rx.pending(ram)? > 0)))
     }
 
-    /// Antes de que el agente escuche no se acepta a nadie: las conexiones esperan fuera.
+    /// Mientras no, las conexiones esperan fuera.
+    fn is_accepting(&self) -> bool {
+        self.guest_ready
+            && self.warning == Warning::NotNeeded
+            && self.connections.len() < MAX_CONNECTIONS
+    }
+
     fn accept(&mut self) {
-        while self.guest_ready && self.connections.len() < MAX_CONNECTIONS {
+        while self.is_accepting() {
             let stream = match self.incoming.try_recv() {
                 Ok(stream) => stream,
                 Err(_) => match self.listener.as_ref().map(|listener| listener.accept()) {
@@ -563,8 +651,7 @@ impl Vsock {
 
     fn interest(&self, unfinished: bool, guest_can_receive: bool) -> Interest {
         let mut sources = Vec::new();
-        if self.guest_ready
-            && self.connections.len() < MAX_CONNECTIONS
+        if self.is_accepting()
             && let Some(listener) = &self.listener
         {
             sources.push((Source::Listener(Arc::clone(listener)), PollFlags::IN));
@@ -617,9 +704,18 @@ impl VirtioDevice for Vsock {
         Ok(false)
     }
 
+    /// Lo último que mandó el invitado llega a quien siga escuchando, que verá cerrarse la conexión.
+    fn drain(&mut self, queues: &mut [Queue], ram: &dyn GuestRam) -> Result<bool, QueueError> {
+        let [_rx, tx, _events] = queues else {
+            return Err(QueueError::Request("vsock has exactly three queues"));
+        };
+        self.receive(tx, ram)
+    }
+
     fn reset(&mut self) {
         self.connections.clear();
         self.resets.clear();
+        self.warning = Warning::NotNeeded;
         self.guest_ready = false;
     }
 }
@@ -637,6 +733,7 @@ mod tests {
     const RX_BUFFERS: u64 = 0x1_0000;
     const RX_BUFFER: u32 = 0x1000;
     const TX_BUFFER: u64 = 0x8000;
+    const EVENT_BUFFER: u64 = 0x7000;
 
     /// Un invitado que habla con el dispositivo paquete a paquete.
     struct Guest {
@@ -645,9 +742,24 @@ mod tests {
         connector: Connector,
         rx: Driver,
         tx: Driver,
+        events: Driver,
         queues: Vec<Queue>,
         next_rx: u64,
         interest: Interest,
+    }
+
+    fn from_agent(op: u16, host_port: u32, len: u32) -> Header {
+        Header {
+            source_cid: GUEST_CID,
+            target_cid: HOST_CID,
+            source_port: PORTS.agent,
+            target_port: host_port,
+            len,
+            kind: TYPE_STREAM,
+            op,
+            buffer_size: 10_000,
+            ..Header::default()
+        }
     }
 
     impl Guest {
@@ -656,7 +768,11 @@ mod tests {
             let (device, connector) = Vsock::new(PORTS, None).unwrap();
             let mut rx = Driver::new(&ram, 0x1000, 16);
             let tx = Driver::new(&ram, 0x2000, 16);
-            let queues = vec![rx.device_queue(&ram), tx.device_queue(&ram), Queue::new(8)];
+            let mut events = Driver::new(&ram, 0x3000, 4);
+            let queues = [&rx, &tx, &events].map(|driver| driver.device_queue(&ram));
+            for _ in 0..4 {
+                events.add(&ram, &[], &[(EVENT_BUFFER, 4)]);
+            }
             for index in 0..16 {
                 let buffer = RX_BUFFERS + index * u64::from(RX_BUFFER);
                 rx.add(&ram, &[], &[(buffer, RX_BUFFER)]);
@@ -667,37 +783,57 @@ mod tests {
                 connector,
                 rx,
                 tx,
-                queues,
+                events,
+                queues: queues.into(),
                 next_rx: 0,
                 interest: Interest::default(),
             }
+        }
+
+        /// Cambia el dispositivo por otro, como al congelar y poner en marcha la máquina.
+        fn freeze_and_resume(&mut self) {
+            self.device.drain(&mut self.queues, &self.ram).unwrap();
+            // Tiene los sockets abiertos, como el hilo del canal, que al congelar ya ha acabado.
+            self.interest = Interest::default();
+            let state = self.device.save();
+            let (device, connector) = Vsock::new(PORTS, None).unwrap();
+            self.device = device.resume(state);
+            self.connector = connector;
+        }
+
+        /// Lee un aviso, si lo hay, y devuelve su hueco como hace Linux.
+        fn read_event(&mut self) -> bool {
+            let Some(len) = self.events.take_used(&self.ram) else {
+                return false;
+            };
+            assert_eq!((len, self.ram.bytes(EVENT_BUFFER, 4)), (4, vec![0; 4]));
+            self.events.add(&self.ram, &[], &[(EVENT_BUFFER, 4)]);
+            true
         }
 
         fn service(&mut self) {
             (_, self.interest) = self.device.service(&mut self.queues, &self.ram).unwrap();
         }
 
-        fn send_raw(&mut self, header: Header, payload: &[u8]) {
+        /// Pone un paquete en la cola sin que el dispositivo lo vea aún.
+        fn post(&mut self, header: Header, payload: &[u8]) {
             self.ram.write(TX_BUFFER, &header.encode()).unwrap();
             self.ram.write(TX_BUFFER + 0x100, payload).unwrap();
             let data = (TX_BUFFER + 0x100, payload.len() as u32);
             self.tx
                 .add(&self.ram, &[(TX_BUFFER, HEADER_SIZE as u32), data], &[]);
+        }
+
+        fn send_raw(&mut self, header: Header, payload: &[u8]) {
+            self.post(header, payload);
             self.service();
         }
 
         fn send(&mut self, op: u16, host_port: u32, flags: u32, forwarded: u32, payload: &[u8]) {
             let header = Header {
-                source_cid: GUEST_CID,
-                target_cid: HOST_CID,
-                source_port: PORTS.agent,
-                target_port: host_port,
-                len: payload.len() as u32,
-                kind: TYPE_STREAM,
-                op,
                 flags,
-                buffer_size: 10_000,
                 forwarded,
+                ..from_agent(op, host_port, payload.len() as u32)
             };
             self.send_raw(header, payload);
         }
@@ -858,6 +994,55 @@ mod tests {
     }
 
     #[test]
+    fn freezing_cuts_connections_and_the_guest_hears_before_any_new_one() {
+        let mut guest = Guest::new();
+        guest.announce();
+        let (mut host, port) = guest.connected();
+        // Mandado justo antes de parar: el dispositivo aún no lo ha visto.
+        guest.post(from_agent(OP_DATA, port, 4), b"last");
+        guest.freeze_and_resume();
+        let mut out = Vec::new();
+        host.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"last");
+
+        let _new = guest.connector.connect().unwrap();
+        assert!(guest.receive().is_empty(), "the guest would cut it off");
+        assert!(guest.interest.sources.is_empty() && !guest.interest.unfinished);
+        assert!(guest.read_event());
+        let packets = guest.receive();
+        assert_eq!(packets[0].0.op, OP_REQUEST);
+        assert_ne!(packets[0].0.source_port, port);
+        assert!(!guest.read_event());
+    }
+
+    #[test]
+    fn freezing_again_before_the_guest_hears_keeps_waiting() {
+        let mut guest = Guest::new();
+        guest.announce();
+        let _host = guest.connected();
+        // La primera vez, antes de que dé tiempo a mandar el aviso; la segunda, ya mandado.
+        guest.freeze_and_resume();
+        guest.freeze_and_resume();
+        guest.service();
+        guest.freeze_and_resume();
+        let _new = guest.connector.connect().unwrap();
+        assert!(guest.receive().is_empty());
+        assert!(guest.read_event());
+        assert_eq!(guest.receive_ops(), [OP_REQUEST]);
+        assert!(!guest.read_event());
+    }
+
+    #[test]
+    fn an_announcement_made_while_freezing_is_not_lost() {
+        let mut guest = Guest::new();
+        guest.post(from_agent(OP_REQUEST, PORTS.ready, 0), b"");
+        guest.freeze_and_resume();
+        let _new = guest.connector.connect().unwrap();
+        assert_eq!(guest.receive_ops(), [OP_RESET, OP_REQUEST]);
+        assert!(!guest.read_event(), "there was nothing to cut");
+    }
+
+    #[test]
     fn calls_from_the_guest_are_refused() {
         let mut guest = Guest::new();
         guest.announce();
@@ -892,6 +1077,8 @@ mod tests {
         HostLeaves,
         Connects,
         Receives,
+        Freezes,
+        ReadsEvent,
     }
 
     fn step() -> impl Strategy<Value = Step> {
@@ -929,6 +1116,8 @@ mod tests {
             1 => Just(Step::HostLeaves),
             2 => Just(Step::Connects),
             4 => Just(Step::Receives),
+            1 => Just(Step::Freezes),
+            1 => Just(Step::ReadsEvent),
         ]
     }
 
@@ -961,6 +1150,8 @@ mod tests {
                         hosts.push(host);
                     }
                     Step::Receives => { guest.receive(); }
+                    Step::Freezes => guest.freeze_and_resume(),
+                    Step::ReadsEvent => { guest.read_event(); }
                 }
                 prop_assert!(guest.device.resets.len() <= MAX_RESETS + MAX_CONNECTIONS);
                 for connection in guest.device.connections.values() {
