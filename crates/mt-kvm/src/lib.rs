@@ -8,7 +8,7 @@ mod vcpu;
 mod vm;
 
 pub use error::{Error, Result};
-pub use memory::{GuestMemory, PAGE_SIZE};
+pub use memory::{GuestMemory, PAGE_SIZE, SealedMemory};
 pub use state::VmState;
 pub use vcpu::{Exit, Kicker, Vcpu};
 pub use vm::{Kvm, Vm};

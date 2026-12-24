@@ -1,11 +1,25 @@
 use crate::error::{Error, Result};
+use std::fs::File;
+use std::io;
+use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 pub const PAGE_SIZE: u64 = 4096;
 
+// Bits de cada entrada de `/proc/self/pagemap`.
+const PAGE_PRESENT: u64 = 1 << 63;
+const PAGE_SWAPPED: u64 = 1 << 62;
+const PAGE_OF_FILE: u64 = 1 << 61;
+const PAGE_ENTRY_SIZE: usize = size_of::<u64>();
+
 /// RAM del invitado, en un `memfd` que admite sellos para poder congelarla después (ADR 0002).
+///
+/// La de una máquina que arranca de cero es suya entera; la de un clon es la de su plantilla más las
+/// páginas que haya cambiado. Las dos acaban en una [`SealedMemory`] con [`GuestMemory::seal`].
 ///
 /// Nunca entrega referencias a su contenido: el invitado puede cambiarlo mientras se lee, así que
 /// solo se copia hacia dentro o hacia fuera.
@@ -13,7 +27,16 @@ pub const PAGE_SIZE: u64 = 4096;
 pub struct GuestMemory {
     base: NonNull<u8>,
     len: usize,
-    _fd: OwnedFd,
+    fd: Arc<OwnedFd>,
+    /// Lo que se escribe no llega a `fd`, que es el de una plantilla.
+    private: bool,
+}
+
+/// RAM de una plantilla. El kernel impide que nadie la cambie, tampoco este proceso.
+#[derive(Clone, Debug)]
+pub struct SealedMemory {
+    fd: Arc<OwnedFd>,
+    len: usize,
 }
 
 // SAFETY: el mapa vive tanto como el valor y solo se accede copiando bytes por puntero.
@@ -45,22 +68,81 @@ impl GuestMemory {
         if unsafe { libc::ftruncate(fd.as_raw_fd(), file_len) } < 0 {
             return Err(Error::last_os("ftruncate"));
         }
-        // SAFETY: mapa nuevo elegido por el kernel, sobre un fichero de ese mismo tamaño.
-        let address = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_NORESERVE,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if address == libc::MAP_FAILED {
-            return Err(Error::last_os("mmap of guest memory"));
+        let base = map(&fd, len, libc::MAP_SHARED)?;
+        Ok(Self {
+            base,
+            len,
+            fd: Arc::new(fd),
+            private: false,
+        })
+    }
+
+    /// Congela el contenido. Solo copia si es la memoria de un clon, que está repartida entre su
+    /// plantilla y sus páginas.
+    pub fn seal(self) -> Result<SealedMemory> {
+        let whole = if self.private { self.merge()? } else { self };
+        let (fd, len) = (Arc::clone(&whole.fd), whole.len);
+        // El kernel no sella un fichero mientras quede un mapa que pueda escribirlo.
+        drop(whole);
+        let seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        // SAFETY: descriptor válido y argumento entero.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+            return Err(Error::last_os("sealing guest memory"));
         }
-        let base = NonNull::new(address.cast()).ok_or(Error::MemorySize(size))?;
-        Ok(Self { base, len, _fd: fd })
+        Ok(SealedMemory { fd, len })
+    }
+
+    /// Copia a un fichero nuevo lo que tenga la plantilla y lo que haya cambiado este clon.
+    ///
+    /// Lo que no está en ninguno de los dos se queda sin copiar y sin mirar: con solo leerlo, el
+    /// kernel le reserva sitio en la plantilla, que acabaría ocupando toda la RAM de la máquina y no
+    /// la que usa.
+    fn merge(&self) -> Result<Self> {
+        let copy = Self::new(self.size())?;
+        let page = PAGE_SIZE as usize;
+        let mut wanted = self.changed_pages()?;
+        for range in data_ranges(&self.fd, self.len)? {
+            let pages = range.start / page..range.end.div_ceil(page).min(wanted.len());
+            wanted[pages].fill(true);
+        }
+        for (index, _) in wanted.iter().enumerate().filter(|(_, wanted)| **wanted) {
+            let offset = index * page;
+            // SAFETY: hay una entrada por página, así que la página cae dentro de los dos mapas, que
+            // miden lo mismo y son distintos.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    self.base.as_ptr().add(offset),
+                    copy.base.as_ptr().add(offset),
+                    page,
+                );
+            }
+        }
+        Ok(copy)
+    }
+
+    /// Qué páginas de un mapa privado ya no son las de su fichero.
+    ///
+    /// Hoy el kernel también reserva en la plantilla las que un clon escribe, así que ya saldrían
+    /// entre los datos de ella. Nada promete que siga siendo así, y fallar aquí sería perder memoria
+    /// del invitado sin enterarse.
+    fn changed_pages(&self) -> Result<Vec<bool>> {
+        let failed = |source| Error::Os {
+            operation: "reading /proc/self/pagemap",
+            source,
+        };
+        let table = File::open("/proc/self/pagemap").map_err(failed)?;
+        let mut entries = vec![0; self.len / PAGE_SIZE as usize * PAGE_ENTRY_SIZE];
+        let start = self.host_address() / PAGE_SIZE * PAGE_ENTRY_SIZE as u64;
+        table.read_exact_at(&mut entries, start).map_err(failed)?;
+        let (entries, _) = entries.as_chunks::<PAGE_ENTRY_SIZE>();
+        Ok(entries
+            .iter()
+            .map(|entry| {
+                let entry = u64::from_ne_bytes(*entry);
+                entry & (PAGE_PRESENT | PAGE_SWAPPED) != 0 && entry & PAGE_OF_FILE == 0
+            })
+            .collect())
     }
 
     #[must_use]
@@ -129,14 +211,195 @@ impl GuestMemory {
 
 impl Drop for GuestMemory {
     fn drop(&mut self) {
-        // SAFETY: es el mapa creado en `new` y ya no queda quien lo use.
+        // SAFETY: es el mapa creado con el valor y ya no queda quien lo use.
         unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) };
     }
+}
+
+impl SealedMemory {
+    /// La memoria de un clon: empieza igual que esta y solo ocupa lo que cambie.
+    pub fn fork(&self) -> Result<GuestMemory> {
+        Ok(GuestMemory {
+            base: map(&self.fd, self.len, libc::MAP_PRIVATE)?,
+            len: self.len,
+            fd: Arc::clone(&self.fd),
+            private: true,
+        })
+    }
+
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.len as u64
+    }
+}
+
+/// Mapa nuevo de los `len` bytes de `fd`, que tiene que medir eso.
+fn map(fd: &OwnedFd, len: usize, sharing: libc::c_int) -> Result<NonNull<u8>> {
+    // SAFETY: el kernel elige una dirección libre, así que no pisa ningún mapa.
+    let address = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            sharing | libc::MAP_NORESERVE,
+            fd.as_raw_fd(),
+            0,
+        )
+    };
+    if address == libc::MAP_FAILED {
+        return Err(Error::last_os("mmap of guest memory"));
+    }
+    NonNull::new(address.cast()).ok_or(Error::MemorySize(len as u64))
+}
+
+/// Los tramos de un fichero disperso que ocupan sitio; el resto son ceros.
+fn data_ranges(fd: &OwnedFd, len: usize) -> Result<Vec<Range<usize>>> {
+    let seek = |from: usize, whence| {
+        // SAFETY: descriptor válido; nadie usa la posición que mueve.
+        let found = unsafe { libc::lseek(fd.as_raw_fd(), from as libc::off_t, whence) };
+        match usize::try_from(found) {
+            Ok(found) => Ok(found.min(len)),
+            Err(_) => match io::Error::last_os_error() {
+                // No queda nada de lo que se busca.
+                error if error.raw_os_error() == Some(libc::ENXIO) => Ok(len),
+                source => Err(Error::Os {
+                    operation: "finding used guest memory",
+                    source,
+                }),
+            },
+        }
+    };
+    let mut ranges = Vec::new();
+    let mut end = 0;
+    while end < len {
+        let start = seek(end, libc::SEEK_DATA)?;
+        if start == len {
+            break;
+        }
+        end = seek(start, libc::SEEK_HOLE)?;
+        ranges.push(start..end);
+    }
+    Ok(ranges)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    fn read(memory: &GuestMemory, address: u64) -> [u8; 4] {
+        let mut out = [0; 4];
+        memory.read(address, &mut out).unwrap();
+        out
+    }
+
+    fn used_bytes(memory: &SealedMemory) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        let file = File::from(memory.fd.try_clone().unwrap());
+        file.metadata().unwrap().blocks() * 512
+    }
+
+    #[test]
+    fn clones_start_equal_and_never_see_each_other() {
+        let memory = GuestMemory::new(MIB).unwrap();
+        memory.write(0, b"same").unwrap();
+        let template = memory.seal().unwrap();
+        let (one, two) = (template.fork().unwrap(), template.fork().unwrap());
+        one.write(0, b"one!").unwrap();
+        one.store_u16(8192, 7).unwrap();
+        assert_eq!((read(&one, 0), read(&two, 0)), (*b"one!", *b"same"));
+        two.write(0, b"two!").unwrap();
+        assert_eq!((read(&one, 0), read(&two, 0)), (*b"one!", *b"two!"));
+        assert_eq!(two.load_u16(8192).unwrap(), 0);
+        assert_eq!(read(&template.fork().unwrap(), 0), *b"same");
+    }
+
+    #[test]
+    fn a_template_cannot_be_written_by_any_means() {
+        let template = GuestMemory::new(MIB).unwrap().seal().unwrap();
+        assert!(map(&template.fd, template.len, libc::MAP_SHARED).is_err());
+        let file = File::from(template.fd.try_clone().unwrap());
+        assert!(file.write_at(b"x", 0).is_err());
+        assert!(file.set_len(0).is_err());
+        assert!(file.set_len(2 * MIB).is_err());
+    }
+
+    #[test]
+    fn sealing_a_clone_keeps_its_changes_and_leaves_its_template_alone() {
+        let memory = GuestMemory::new(64 * MIB).unwrap();
+        memory.write(0, b"zero").unwrap();
+        memory.write(5 * MIB, b"five").unwrap();
+        let first = memory.seal().unwrap();
+        let clone = first.fork().unwrap();
+        clone.write(5 * MIB, b"FIVE").unwrap();
+        // Donde la plantilla no tenía nada, y al final del todo.
+        clone.write(9 * MIB + 4094, b"nine").unwrap();
+        clone.write(64 * MIB - 4, b"last").unwrap();
+        // Una página de la plantilla que el clon solo ha leído.
+        assert_eq!(read(&clone, 0), *b"zero");
+        let before = used_bytes(&first);
+        let second = clone.seal().unwrap();
+        assert_eq!(used_bytes(&first), before, "copying filled the template");
+        assert!(used_bytes(&second) < 32 * MIB, "it copied empty memory");
+
+        let again = second.fork().unwrap();
+        for (address, expected) in [
+            (0, b"zero"),
+            (5 * MIB, b"FIVE"),
+            (9 * MIB + 4094, b"nine"),
+            (64 * MIB - 4, b"last"),
+            (30 * MIB, b"\0\0\0\0"),
+        ] {
+            assert_eq!(read(&again, address), *expected, "{address:#x}");
+        }
+        let original = first.fork().unwrap();
+        assert_eq!(read(&original, 5 * MIB), *b"five");
+        assert_eq!(read(&original, 9 * MIB + 4094), [0; 4]);
+    }
+
+    #[test]
+    fn pages_sent_to_swap_are_not_lost() {
+        let memory = GuestMemory::new(4 * MIB).unwrap();
+        memory.write(0, &[1; MIB as usize]).unwrap();
+        let clone = memory.seal().unwrap().fork().unwrap();
+        clone.write(MIB / 2, &[2; 2 * MIB as usize]).unwrap();
+        // Es una petición: sin swap, las páginas se quedan donde están y la prueba vale igual.
+        // SAFETY: el mapa entero es de `clone`, y sacarlo a disco no cambia lo que se lee en él.
+        let result =
+            unsafe { libc::madvise(clone.base.as_ptr().cast(), clone.len, libc::MADV_PAGEOUT) };
+        assert_eq!(result, 0);
+        let changed = clone.changed_pages().unwrap();
+        let first = (MIB / 2 / PAGE_SIZE) as usize;
+        let count = (2 * MIB / PAGE_SIZE) as usize;
+        let expected: Vec<bool> = (0..changed.len())
+            .map(|page| (first..first + count).contains(&page))
+            .collect();
+        assert_eq!(changed, expected);
+        let copy = clone.seal().unwrap().fork().unwrap();
+        let mut contents = vec![0; 4 * MIB as usize];
+        copy.read(0, &mut contents).unwrap();
+        let expected = |index: usize| match index as u64 {
+            0..0x8_0000 => 1,
+            0x8_0000..0x28_0000 => 2,
+            _ => 0,
+        };
+        let wrong = (0..contents.len()).find(|&index| contents[index] != expected(index));
+        assert_eq!(wrong, None);
+    }
+
+    #[test]
+    fn a_clone_outlives_its_template() {
+        let memory = GuestMemory::new(MIB).unwrap();
+        memory.write(0, b"same").unwrap();
+        let clone = memory.seal().unwrap().fork().unwrap();
+        clone.write(4096, b"mine").unwrap();
+        let sealed = clone.seal().unwrap().fork().unwrap();
+        assert_eq!(
+            (read(&sealed, 0), read(&sealed, 4096)),
+            (*b"same", *b"mine")
+        );
+    }
 
     #[test]
     fn reads_back_what_was_written() {
