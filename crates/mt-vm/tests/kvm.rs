@@ -2,14 +2,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use mt_protocol::{AGENT_PORT, Client, ClientError, READY_PORT};
-use mt_vm::{Config, Error, Initramfs, Machine, Outcome, Overlay, Vsock, VsockPorts};
+use mt_protocol::{AGENT_PORT, Client, ClientError, Command, ExitStatus, Output, READY_PORT};
+use mt_vm::{Config, Connector, Error, Initramfs, Machine, Outcome, Overlay, Vsock, VsockPorts};
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 
@@ -35,6 +35,10 @@ impl Write for Console {
 
 /// Corre la máquina con tiempo límite: una vCPU mal puesta se cuelga sin decir nada.
 fn run(mut machine: Machine<Console>, limit: Duration) -> Result<Outcome, Error> {
+    run_for(&mut machine, limit)
+}
+
+fn run_for(machine: &mut Machine<Console>, limit: Duration) -> Result<Outcome, Error> {
     let kicker = machine.kicker();
     let (finished, wait) = mpsc::channel::<()>();
     let watchdog = thread::spawn(move || {
@@ -119,6 +123,53 @@ fn a_kick_before_running_is_not_lost() {
     assert_eq!(machine.run().unwrap(), Outcome::Interrupted);
 }
 
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_program_goes_on_where_it_was_in_a_new_machine() {
+    let console = Console::default();
+    // Cuenta en un registro vectorial y escribe cada valor, así que casi todos los cortes caen con
+    // un acceso a medias.
+    let code = [
+        0x0f, 0x20, 0xe0, // mov rax, cr4
+        0x0d, 0x00, 0x06, 0, 0, // or eax, 0x600: permite usar SSE
+        0x0f, 0x22, 0xe0, // mov cr4, rax
+        0xb8, 1, 0, 0, 0, // mov eax, 1
+        0x66, 0x0f, 0x6e, 0xc8, // movd xmm1, eax
+        0x66, 0x0f, 0xef, 0xc0, // pxor xmm0, xmm0
+        0x66, 0xba, 0xf8, 0x03, // mov dx, 0x3f8
+        0x66, 0x0f, 0x7e, 0xc0, // bucle: movd eax, xmm0
+        0xee, // out dx, al
+        0x66, 0x0f, 0xd4, 0xc1, // paddq xmm0, xmm1
+        0xeb, 0xf5, // jmp bucle
+    ];
+    let mut machine = Machine::bare(bare_config(), &code, console.clone()).unwrap();
+    let mut written = 0;
+    for _ in 0..20 {
+        let outcome = run_for(&mut machine, Duration::from_millis(20));
+        assert_eq!(outcome.unwrap(), Outcome::Interrupted);
+        let total = console.0.lock().unwrap().len();
+        assert!(total > written, "the guest made no progress");
+        written = total;
+        machine.rebuild().unwrap();
+    }
+    let bytes = console.0.lock().unwrap();
+    let wrong = (0usize..).zip(bytes.iter()).find(|(n, b)| **b != *n as u8);
+    assert_eq!(wrong, None);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_machine_that_finished_cannot_move() {
+    let code = [0xb0, 0xfe, 0xe6, 0x64]; // mov al, 0xfe; out 0x64, al
+    let mut machine = Machine::bare(bare_config(), &code, Console::default()).unwrap();
+    let outcome = run_for(&mut machine, Duration::from_millis(500));
+    assert_eq!(outcome.unwrap(), Outcome::Finished);
+    assert!(matches!(
+        machine.rebuild(),
+        Err(Error::Kvm(mt_kvm::Error::UnfinishedExit))
+    ));
+}
+
 fn path(variable: &str) -> PathBuf {
     PathBuf::from(std::env::var_os(variable).expect("run scripts/kvm-test.sh"))
 }
@@ -198,9 +249,8 @@ fn linux_runs_from_the_base_image_without_changing_it() {
     );
 }
 
-#[test]
-#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
-fn files_go_in_and_come_out() {
+/// Una máquina con disco y canal; hay que ponerla en marcha para que el agente conteste.
+fn machine_with_agent() -> (Machine<Console>, Connector) {
     let base = std::fs::File::open(path("MITOSIS_DISK")).unwrap();
     let disk = Overlay::new(base, tempfile::tempfile().unwrap()).unwrap();
     let ports = VsockPorts {
@@ -221,6 +271,13 @@ fn files_go_in_and_come_out() {
         Console::default(),
     )
     .unwrap();
+    (machine, connector)
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn files_go_in_and_come_out() {
+    let (machine, connector) = machine_with_agent();
     let kicker = machine.kicker();
     let guest = thread::spawn(move || run(machine, Duration::from_secs(15)));
     let client = || Client::new(connector.connect().unwrap());
@@ -240,4 +297,66 @@ fn files_go_in_and_come_out() {
     assert_eq!(guest.join().unwrap().unwrap(), Outcome::Interrupted);
     // Sin máquina no hay con quién hablar.
     assert!(connector.connect().is_err());
+}
+
+/// Ejecuta una orden de shell en el invitado y devuelve lo que escribe.
+fn shell(connector: &Connector, script: &str) -> String {
+    let command = Command {
+        arguments: ["sh", "-c", script].map(Into::into).to_vec(),
+        ..Command::default()
+    };
+    let mut text = Vec::new();
+    let client = Client::new(connector.connect().unwrap());
+    let status = client.run(command, None, |output| {
+        let (Output::Stdout(data) | Output::Stderr(data)) = output;
+        text.extend_from_slice(data);
+        Ok(())
+    });
+    let text = String::from_utf8(text).unwrap();
+    assert_eq!(status.unwrap(), ExitStatus::Code(0), "{text}");
+    text
+}
+
+/// Corre la máquina a trozos mientras `work` habla con ella, con `between` en cada corte.
+fn run_in_slices<T: Send + 'static>(
+    machine: &mut Machine<Console>,
+    work: impl FnOnce() -> T + Send + 'static,
+    mut between: impl FnMut(&mut Machine<Console>),
+) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let work = thread::spawn(work);
+    while !work.is_finished() {
+        assert!(Instant::now() < deadline, "the guest stopped answering");
+        let outcome = run_for(machine, Duration::from_millis(40));
+        assert_eq!(outcome.unwrap(), Outcome::Interrupted);
+        between(machine);
+    }
+    work.join().unwrap()
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn linux_does_not_notice_that_its_machine_is_replaced() {
+    let (mut machine, connector) = machine_with_agent();
+    let mut moves = 0;
+    // Disco, canal, temporizadores y registros vectoriales, con la máquina cambiando sin parar.
+    let work = move || {
+        shell(
+            &connector,
+            "for i in $(seq 100); do echo $i; sleep 0.01; done
+             head -c 30000000 /dev/urandom > /srv/data
+             sync
+             echo 3 > /proc/sys/vm/drop_caches
+             sha256sum < /srv/data > /srv/first
+             echo 3 > /proc/sys/vm/drop_caches
+             sha256sum < /srv/data | cmp - /srv/first && echo same",
+        )
+    };
+    let text = run_in_slices(&mut machine, work, |machine| {
+        machine.rebuild().unwrap();
+        moves += 1;
+    });
+    let expected: String = (1..=100).map(|n| format!("{n}\n")).collect();
+    assert_eq!(text, expected + "same\n");
+    assert!(moves >= 10, "{moves}");
 }

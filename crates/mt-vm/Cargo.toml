@@ -18,5 +18,6 @@ thiserror.workspace = true
 mt-protocol.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
+
 [lints]
 workspace = true

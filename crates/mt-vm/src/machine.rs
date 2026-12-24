@@ -108,9 +108,7 @@ impl<W: Write> Machine<W> {
         }
         let memory = Arc::new(GuestMemory::new(size)?);
         let kvm = Kvm::open()?;
-        let vm = kvm.create_vm(Arc::clone(&memory))?;
-        vm.create_interrupt_controller()?;
-        let mut vcpu = vm.create_vcpu(0)?;
+        let (vm, mut vcpu) = create(&kvm, &memory)?;
         vcpu.set_cpuid(&boot::single_cpu(kvm.supported_cpuid()?))?;
         let mut bus = Bus::new(Ram(Arc::clone(&memory)));
         if let Some(disk) = config.disk {
@@ -138,6 +136,18 @@ impl<W: Write> Machine<W> {
             bus,
             vsock,
         })
+    }
+
+    /// Pasa el invitado a una máquina de KVM nueva y suelta la de antes, sin que lo note: su
+    /// memoria y sus dispositivos son los mismos. Solo vale tras [`Outcome::Interrupted`], y los
+    /// [`Kicker`] que se hubieran sacado dejan de servir.
+    pub fn rebuild(&mut self) -> Result<()> {
+        let state = self.vm.save(&self.vcpu)?;
+        let (vm, mut vcpu) = create(&Kvm::open()?, &self.bus.ram().0)?;
+        vm.restore(&mut vcpu, &state)?;
+        self.vcpu = vcpu;
+        self.vm = vm;
+        Ok(())
     }
 
     #[must_use]
@@ -178,6 +188,13 @@ impl<W: Write> Machine<W> {
             }
         })
     }
+}
+
+fn create(kvm: &Kvm, memory: &Arc<GuestMemory>) -> Result<(Vm, Vcpu)> {
+    let vm = kvm.create_vm(Arc::clone(memory))?;
+    vm.create_interrupt_controller()?;
+    let vcpu = vm.create_vcpu(0)?;
+    Ok((vm, vcpu))
 }
 
 fn run_vcpu<W: Write>(
