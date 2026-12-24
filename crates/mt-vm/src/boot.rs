@@ -183,11 +183,14 @@ pub(crate) fn enter_long_mode(
     Ok(())
 }
 
-/// KVM describe la CPU del anfitrión; aquí se deja como un procesador de un solo núcleo.
+/// KVM describe la CPU del anfitrión; aquí se deja como un procesador de un solo núcleo y sin
+/// virtualización: una máquina dentro de otra tendría un estado que no se guarda al congelar.
 pub(crate) fn single_cpu(mut entries: Vec<CpuidEntry>) -> Vec<CpuidEntry> {
     const HYPER_THREADING: u32 = 1 << 28;
     const TSC_DEADLINE: u32 = 1 << 24;
     const HYPERVISOR: u32 = 1 << 31;
+    const INTEL_VIRTUALIZATION: u32 = 1 << 5;
+    const AMD_VIRTUALIZATION: u32 = 1 << 2;
 
     // Topología extendida: sin estas hojas, Linux usa las clásicas, que ya dicen un núcleo.
     entries.retain(|entry| !matches!(entry.function, 0xb | 0x1f | 0x8000_001e | 0x8000_0026));
@@ -196,9 +199,11 @@ pub(crate) fn single_cpu(mut entries: Vec<CpuidEntry>) -> Vec<CpuidEntry> {
             1 => {
                 entry.ebx = (entry.ebx & 0xffff) | (1 << 16);
                 entry.ecx |= TSC_DEADLINE | HYPERVISOR;
+                entry.ecx &= !INTEL_VIRTUALIZATION;
                 entry.edx &= !HYPER_THREADING;
             }
             4 | 0x8000_001d => entry.eax &= 0x3fff,
+            0x8000_0001 => entry.ecx &= !AMD_VIRTUALIZATION,
             0x8000_0008 => entry.ecx = 0,
             _ => {}
         }
@@ -224,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn cpuid_reports_one_core() {
+    fn cpuid_reports_one_core_that_cannot_virtualize() {
         let entry = |function, value| CpuidEntry {
             function,
             eax: value,
@@ -237,10 +242,12 @@ mod tests {
             entry(1, u32::MAX),
             entry(0xb, 1),
             entry(0x8000_0008, u32::MAX),
+            entry(0x8000_0001, u32::MAX),
         ]);
-        assert_eq!(cpuid.len(), 2);
+        assert_eq!(cpuid.len(), 3);
         assert_eq!(cpuid[0].ebx >> 16, 1);
         assert_eq!(cpuid[0].edx & (1 << 28), 0);
         assert_eq!(cpuid[1].ecx, 0);
+        assert_eq!((cpuid[0].ecx & (1 << 5), cpuid[2].ecx & (1 << 2)), (0, 0));
     }
 }
