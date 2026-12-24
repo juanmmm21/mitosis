@@ -2,7 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use mt_vm::{Config, Error, Initramfs, Machine, Outcome, Overlay};
+use mt_protocol::{AGENT_PORT, Client, ClientError, READY_PORT};
+use mt_vm::{Config, Error, Initramfs, Machine, Outcome, Overlay, Vsock, VsockPorts};
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
@@ -195,4 +196,48 @@ fn linux_runs_from_the_base_image_without_changing_it() {
         layer.metadata().unwrap().blocks() > 0,
         "nothing was written"
     );
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn files_go_in_and_come_out() {
+    let base = std::fs::File::open(path("MITOSIS_DISK")).unwrap();
+    let disk = Overlay::new(base, tempfile::tempfile().unwrap()).unwrap();
+    let ports = VsockPorts {
+        agent: AGENT_PORT,
+        ready: READY_PORT,
+    };
+    let (vsock, connector) = Vsock::new(ports, None).unwrap();
+    let initramfs = Initramfs::with_init(&input("MITOSIS_INIT")).unwrap();
+    let machine = Machine::linux(
+        Config {
+            memory: 128 * MIB,
+            disk: Some(disk),
+            vsock: Some(vsock),
+        },
+        &input("MITOSIS_KERNEL"),
+        &initramfs.finish().unwrap(),
+        "console=ttyS0 reboot=k panic=-1 quiet",
+        Console::default(),
+    )
+    .unwrap();
+    let kicker = machine.kicker();
+    let guest = thread::spawn(move || run(machine, Duration::from_secs(15)));
+    let client = || Client::new(connector.connect().unwrap());
+
+    let contents: Vec<u8> = (0..3_000_000u32).map(|n| (n / 11) as u8).collect();
+    let target = b"/srv/new/folder/data";
+    client().write_file(target, 0o640, &contents[..]).unwrap();
+    let mut back = Vec::new();
+    let size = client().read_file(target, &mut back).unwrap();
+    assert_eq!(size, contents.len() as u64);
+    assert!(back == contents);
+
+    let refused = client().read_file(b"/no/such/file", &mut Vec::new());
+    assert!(matches!(refused, Err(ClientError::Refused(_))));
+
+    kicker.kick();
+    assert_eq!(guest.join().unwrap().unwrap(), Outcome::Interrupted);
+    // Sin máquina no hay con quién hablar.
+    assert!(connector.connect().is_err());
 }

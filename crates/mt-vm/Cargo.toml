@@ -15,6 +15,7 @@ mt-devices.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+mt-protocol.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 [lints]

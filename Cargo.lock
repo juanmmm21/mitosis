@@ -297,7 +297,9 @@ name = "mitosis"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "mt-protocol",
  "mt-vm",
+ "tempfile",
  "thiserror",
 ]
 
@@ -344,6 +346,7 @@ version = "0.1.0"
 dependencies = [
  "mt-devices",
  "mt-kvm",
+ "mt-protocol",
  "proptest",
  "tempfile",
  "thiserror",
