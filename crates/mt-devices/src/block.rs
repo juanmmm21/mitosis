@@ -185,6 +185,7 @@ impl VirtioDevice for Block {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::Image;
     use crate::testing::{Driver, Ram};
     use proptest::prelude::*;
     use std::io::Write;
@@ -196,7 +197,8 @@ mod tests {
     fn device(blocks: usize) -> Block {
         let mut base = tempfile::tempfile().unwrap();
         base.write_all(&vec![b'b'; blocks * 4096]).unwrap();
-        Block::new(Overlay::new(base, tempfile::tempfile().unwrap()).unwrap())
+        let image = Image::new(base).unwrap();
+        Block::new(Overlay::new(image, tempfile::tempfile().unwrap()).unwrap())
     }
 
     /// Lanza una petición y devuelve el estado y los bytes que dice haber escrito.

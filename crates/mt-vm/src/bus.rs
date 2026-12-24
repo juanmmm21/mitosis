@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use mt_devices::virtio::{Mmio, MmioState, QueueError};
-use mt_devices::{BadAddress, Block, GuestRam, Overlay, Vsock, VsockState};
+use mt_devices::{BadAddress, Block, GuestRam, Image, Vsock, VsockState};
 use mt_kvm::GuestMemory;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -70,10 +70,10 @@ impl Device {
     }
 }
 
-/// Un dispositivo congelado. El disco se lleva sus ficheros; del canal hay que poner otro.
-#[derive(Debug)]
+/// Un dispositivo congelado, del que salen los de todos los clones.
+#[derive(Clone, Debug)]
 pub(crate) enum FrozenDevice {
-    Disk(MmioState, Overlay),
+    Disk(MmioState, Image),
     Channel(MmioState, VsockState),
 }
 
@@ -129,7 +129,9 @@ impl Bus {
     /// Los dispositivos en su orden, y la memoria.
     pub fn freeze(self) -> (Vec<FrozenDevice>, Ram) {
         let devices = self.devices.into_iter().map(|device| match device {
-            Device::Disk(disk) => FrozenDevice::Disk(disk.save(), disk.into_device().into_disk()),
+            Device::Disk(disk) => {
+                FrozenDevice::Disk(disk.save(), disk.into_device().into_disk().freeze())
+            }
             Device::Channel(channel) => {
                 let channel = lock(&channel);
                 FrozenDevice::Channel(channel.save(), channel.device().save())
@@ -198,6 +200,7 @@ pub(crate) fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mt_devices::Overlay;
     use mt_kvm::PAGE_SIZE;
 
     #[test]
@@ -206,7 +209,7 @@ mod tests {
         let mut bus = Bus::new(Ram(Arc::clone(&memory)));
         let base = tempfile::tempfile().unwrap();
         base.set_len(PAGE_SIZE).unwrap();
-        let disk = Overlay::new(base, tempfile::tempfile().unwrap()).unwrap();
+        let disk = Overlay::new(Image::new(base).unwrap(), tempfile::tempfile().unwrap()).unwrap();
         bus.attach(Device::Disk(Mmio::new(Block::new(disk))))
             .unwrap();
         // Lo que hace un controlador: aceptar virtio 1, configurar la cola y ponerse en marcha.

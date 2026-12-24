@@ -3,7 +3,7 @@ use crate::names::Names;
 use crate::{Error, MachineArgs};
 use mt_protocol::ClientError::{Closed, Protocol};
 use mt_protocol::{AGENT_PORT, Client, ExitStatus, Output, READY_PORT};
-use mt_vm::{Kicker, Machine, Outcome, Overlay, Vsock, VsockPorts};
+use mt_vm::{Image, Kicker, Machine, Outcome, Overlay, Vsock, VsockPorts};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -84,7 +84,7 @@ pub fn run(
     };
     let base = File::open(disk).map_err(at(disk))?;
     let layer = tempfile::tempfile_in(scratch).map_err(at(scratch))?;
-    let overlay = Overlay::new(base, layer).map_err(at(disk))?;
+    let overlay = Overlay::new(Image::new(base).map_err(at(disk))?, layer).map_err(at(scratch))?;
 
     let (listener, _reservation) = match name {
         Some(name) => {

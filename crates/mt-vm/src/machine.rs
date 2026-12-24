@@ -4,7 +4,8 @@ use crate::dump::RegisterDump;
 use crate::error::{Error, Result};
 use mt_devices::virtio::{Mmio, QueueError};
 use mt_devices::{Block, Overlay, Serial, SerialState, Vsock, Waker};
-use mt_kvm::{Exit, GuestMemory, Kicker, Kvm, Vcpu, Vm, VmState};
+use mt_kvm::{Exit, GuestMemory, Kicker, Kvm, SealedMemory, Vcpu, Vm, VmState};
+use std::fs::File;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -79,13 +80,21 @@ pub struct Machine<W> {
     channel: Option<Channel>,
 }
 
-/// Una máquina parada, sin nada de KVM: su memoria, su disco y el estado de todo lo demás.
-#[derive(Debug)]
-pub struct Frozen {
-    memory: Ram,
+/// Una máquina congelada de la que se sacan clones. No cambia nunca: ni su memoria ni su disco.
+#[derive(Clone, Debug)]
+pub struct Template {
+    memory: SealedMemory,
     vm: VmState,
     serial: SerialState,
     devices: Vec<FrozenDevice>,
+}
+
+/// Lo que un clon no comparte con nadie. Lleva justo lo que tuviera la máquina original.
+#[derive(Debug, Default)]
+pub struct Fresh {
+    /// Fichero vacío para lo que escriba en el disco.
+    pub layer: Option<File>,
+    pub vsock: Option<Vsock>,
 }
 
 impl<W: Write> Machine<W> {
@@ -145,58 +154,75 @@ impl<W: Write> Machine<W> {
         })
     }
 
-    /// Congela la máquina. Solo vale tras [`Outcome::Interrupted`]. Las conexiones abiertas con el
-    /// agente se cierran; lo demás sigue como estaba al pasar por [`Machine::resume`].
-    pub fn freeze(mut self) -> Result<Frozen> {
-        // Las interrupciones de lo que se acaba aquí forman parte del estado que se guarda después.
-        for line in self.bus.drain()? {
-            self.vm.pulse_irq(line)?;
-        }
-        let vm = self.vm.save(&self.vcpu)?;
-        let (devices, memory) = self.bus.freeze();
-        Ok(Frozen {
-            memory,
+    /// Congela la máquina. Solo vale tras [`Outcome::Interrupted`]. La original no sobrevive: quien
+    /// quiera seguir con ella saca un clon, que sigue donde estaba salvo por las conexiones abiertas
+    /// con el agente, que se cierran.
+    pub fn freeze(self) -> Result<Template> {
+        let Self {
+            vcpu,
             vm,
-            serial: self.serial.save(),
+            serial,
+            mut bus,
+            channel,
+        } = self;
+        // Las interrupciones de lo que se acaba aquí forman parte del estado que se guarda después.
+        for line in bus.drain()? {
+            vm.pulse_irq(line)?;
+        }
+        let state = vm.save(&vcpu)?;
+        let (devices, ram) = bus.freeze();
+        // Todos tienen la memoria a mano, y para sellarla no puede quedar nadie.
+        drop((vcpu, vm, channel));
+        let memory = Arc::into_inner(ram.0).ok_or(Error::MemoryInUse)?;
+        Ok(Template {
+            memory: memory.seal()?,
+            vm: state,
+            serial: serial.save(),
             devices,
         })
     }
 
-    /// Pone en marcha una máquina congelada, sin que el invitado note el tiempo que lo ha estado.
-    /// Lleva un `vsock` nuevo si la original tenía canal.
-    pub fn resume(frozen: Frozen, mut vsock: Option<Vsock>, console: W) -> Result<Self> {
-        let Frozen {
-            memory,
-            vm: state,
-            serial,
-            devices,
-        } = frozen;
+    /// Pone en marcha una máquina que sigue donde se congeló `template`, sin que el invitado note el
+    /// tiempo que ha pasado.
+    pub fn from_template(template: &Template, fresh: Fresh, console: W) -> Result<Self> {
+        const DISK: &str = "disk layer";
+        const CHANNEL: &str = "channel";
+        let Fresh {
+            mut layer,
+            mut vsock,
+        } = fresh;
+        let memory = Ram(Arc::new(template.memory.fork()?));
         let mut bus = Bus::new(memory.clone());
         let mut channel = None;
-        for device in devices {
+        for device in template.devices.iter().cloned() {
             match device {
-                FrozenDevice::Disk(registers, disk) => {
+                FrozenDevice::Disk(registers, image) => {
+                    let layer = layer.take().ok_or(Error::PartMismatch(DISK))?;
+                    let disk = Overlay::new(image, layer).map_err(Error::Layer)?;
                     let disk = Mmio::restore(Block::new(disk), registers, &memory)
                         .map_err(in_device("disk"))?;
                     bus.attach(Device::Disk(disk))?;
                 }
                 FrozenDevice::Channel(registers, state) => {
-                    let vsock = vsock.take().ok_or(Error::ChannelMismatch)?.resume(state);
-                    let vsock =
-                        Mmio::restore(vsock, registers, &memory).map_err(in_device("vsock"))?;
+                    let vsock = vsock.take().ok_or(Error::PartMismatch(CHANNEL))?;
+                    let vsock = Mmio::restore(vsock.resume(state), registers, &memory)
+                        .map_err(in_device("vsock"))?;
                     channel = Some(Channel::attach(&mut bus, vsock)?);
                 }
             }
         }
+        if layer.is_some() {
+            return Err(Error::PartMismatch(DISK));
+        }
         if vsock.is_some() {
-            return Err(Error::ChannelMismatch);
+            return Err(Error::PartMismatch(CHANNEL));
         }
         let (vm, mut vcpu) = create(&Kvm::open()?, &memory.0)?;
-        vm.restore(&mut vcpu, &state)?;
+        vm.restore(&mut vcpu, &template.vm)?;
         Ok(Self {
             vcpu,
             vm,
-            serial: Serial::restore(console, serial),
+            serial: Serial::restore(console, template.serial.clone()),
             bus,
             channel,
         })

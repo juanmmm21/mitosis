@@ -2,25 +2,53 @@ use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
+use std::ptr;
+use std::sync::Arc;
 
 /// Unidad de copia de la capa.
 pub const BLOCK_SIZE: u64 = 4096;
 
-/// Disco de copia al escribir: una base que nunca se toca y una capa con lo cambiado (ADR 0002).
-///
-/// La capa guarda cada bloque en su misma posición, así que es un fichero disperso que solo ocupa lo
-/// escrito; el mapa dice qué bloques están en ella.
+/// Contenido de un disco que ya no cambia: una imagen base y las capas cerradas encima (ADR 0002).
+#[derive(Clone, Debug)]
+pub struct Image {
+    base: Arc<File>,
+    /// De la más vieja a la más nueva.
+    layers: Vec<Arc<Layer>>,
+    size: u64,
+}
+
+/// Disco de copia al escribir: una imagen que nunca se toca y una capa con lo cambiado.
 #[derive(Debug)]
 pub struct Overlay {
-    base: File,
-    layer: File,
-    size: u64,
+    image: Image,
+    layer: Layer,
+}
+
+/// Guarda cada bloque en su misma posición, así que es un fichero disperso que solo ocupa lo escrito;
+/// el mapa dice qué bloques están en ella.
+#[derive(Debug)]
+struct Layer {
+    file: File,
     written: Vec<u64>,
 }
 
-impl Overlay {
-    /// `base` basta con que se pueda leer; `layer` tiene que estar vacío.
-    pub fn new(base: File, layer: File) -> io::Result<Self> {
+impl Layer {
+    fn contains(&self, block: u64) -> bool {
+        self.written[(block / 64) as usize] & (1 << (block % 64)) != 0
+    }
+
+    fn mark(&mut self, block: u64) {
+        self.written[(block / 64) as usize] |= 1 << (block % 64);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.written.iter().all(|word| *word == 0)
+    }
+}
+
+impl Image {
+    /// `base` basta con que se pueda leer.
+    pub fn new(base: File) -> io::Result<Self> {
         let size = base.metadata()?.len();
         if size == 0 || !size.is_multiple_of(BLOCK_SIZE) {
             return Err(io::Error::new(
@@ -28,26 +56,54 @@ impl Overlay {
                 format!("disk image size {size} is not a positive multiple of {BLOCK_SIZE}"),
             ));
         }
+        Ok(Self {
+            base: Arc::new(base),
+            layers: Vec::new(),
+            size,
+        })
+    }
+
+    /// Fichero con la versión más nueva de un bloque.
+    fn source(&self, block: u64) -> &File {
+        let newest = self.layers.iter().rev().find(|layer| layer.contains(block));
+        newest.map_or(&self.base, |layer| &layer.file)
+    }
+}
+
+impl Overlay {
+    /// `layer` tiene que estar vacío.
+    pub fn new(image: Image, layer: File) -> io::Result<Self> {
         if layer.metadata()?.len() != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the layer already has contents",
             ));
         }
-        layer.set_len(size)?;
-        let words = (size / BLOCK_SIZE).div_ceil(u64::from(u64::BITS));
+        layer.set_len(image.size)?;
+        let words = (image.size / BLOCK_SIZE).div_ceil(u64::from(u64::BITS));
         let words = usize::try_from(words).map_err(io::Error::other)?;
         Ok(Self {
-            base,
-            layer,
-            size,
-            written: vec![0; words],
+            image,
+            layer: Layer {
+                file: layer,
+                written: vec![0; words],
+            },
         })
+    }
+
+    /// Cierra la capa: el disco queda como imagen para otros. Si nadie escribió, no añade ninguna.
+    #[must_use]
+    pub fn freeze(self) -> Image {
+        let Self { mut image, layer } = self;
+        if !layer.is_empty() {
+            image.layers.push(Arc::new(layer));
+        }
+        image
     }
 
     #[must_use]
     pub fn size(&self) -> u64 {
-        self.size
+        self.image.size
     }
 
     pub fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
@@ -55,14 +111,13 @@ impl Overlay {
         let mut position = range.start;
         while position < range.end {
             // Los bloques seguidos que vienen del mismo sitio se leen de una vez.
-            let from_layer = self.is_written(position / BLOCK_SIZE);
+            let source = self.source(position / BLOCK_SIZE);
             let mut end = next_block(position);
-            while end < range.end && self.is_written(end / BLOCK_SIZE) == from_layer {
+            while end < range.end && ptr::eq(self.source(end / BLOCK_SIZE), source) {
                 end = next_block(end);
             }
             let end = end.min(range.end);
             let part = &mut out[(position - offset) as usize..(end - offset) as usize];
-            let source = if from_layer { &self.layer } else { &self.base };
             source.read_exact_at(part, position)?;
             position = end;
         }
@@ -79,33 +134,34 @@ impl Overlay {
             let block = edge / BLOCK_SIZE;
             let start = block * BLOCK_SIZE;
             let covered = range.start <= start && start + BLOCK_SIZE <= range.end;
-            if !covered && !self.is_written(block) {
+            if !covered && !self.layer.contains(block) {
                 let mut contents = [0; BLOCK_SIZE as usize];
-                self.base.read_exact_at(&mut contents, start)?;
-                self.layer.write_all_at(&contents, start)?;
-                self.mark(block);
+                let source = self.image.source(block);
+                source.read_exact_at(&mut contents, start)?;
+                self.layer.file.write_all_at(&contents, start)?;
+                self.layer.mark(block);
             }
         }
-        self.layer.write_all_at(data, offset)?;
+        self.layer.file.write_all_at(data, offset)?;
         for block in range.start / BLOCK_SIZE..range.end.div_ceil(BLOCK_SIZE) {
-            self.mark(block);
+            self.layer.mark(block);
         }
         Ok(())
     }
 
-    fn check(&self, offset: u64, len: usize) -> io::Result<Range<u64>> {
-        match offset.checked_add(len as u64) {
-            Some(end) if end <= self.size => Ok(offset..end),
-            _ => Err(io::ErrorKind::UnexpectedEof.into()),
+    fn source(&self, block: u64) -> &File {
+        if self.layer.contains(block) {
+            &self.layer.file
+        } else {
+            self.image.source(block)
         }
     }
 
-    fn is_written(&self, block: u64) -> bool {
-        self.written[(block / 64) as usize] & (1 << (block % 64)) != 0
-    }
-
-    fn mark(&mut self, block: u64) {
-        self.written[(block / 64) as usize] |= 1 << (block % 64);
+    fn check(&self, offset: u64, len: usize) -> io::Result<Range<u64>> {
+        match offset.checked_add(len as u64) {
+            Some(end) if end <= self.image.size => Ok(offset..end),
+            _ => Err(io::ErrorKind::UnexpectedEof.into()),
+        }
     }
 }
 
@@ -119,52 +175,111 @@ mod tests {
     use proptest::prelude::*;
     use std::io::Write;
 
-    pub(crate) fn file_with(contents: &[u8]) -> File {
-        let mut file = tempfile::tempfile().unwrap();
+    fn file_with(contents: &[u8]) -> File {
+        let mut file = empty();
         file.write_all(contents).unwrap();
         file
     }
 
+    fn empty() -> File {
+        tempfile::tempfile().unwrap()
+    }
+
+    fn disk_with(contents: &[u8]) -> Overlay {
+        Overlay::new(Image::new(file_with(contents)).unwrap(), empty()).unwrap()
+    }
+
+    fn contents(disk: &Overlay) -> Vec<u8> {
+        let mut out = vec![0; disk.size() as usize];
+        disk.read_at(0, &mut out).unwrap();
+        out
+    }
+
     #[test]
     fn rejects_unusable_files() {
-        let empty = || tempfile::tempfile().unwrap();
-        assert!(Overlay::new(empty(), empty()).is_err());
-        assert!(Overlay::new(file_with(&[0; 5000]), empty()).is_err());
-        assert!(Overlay::new(file_with(&[0; 4096]), file_with(b"x")).is_err());
+        assert!(Image::new(empty()).is_err());
+        assert!(Image::new(file_with(&[0; 5000])).is_err());
+        let image = Image::new(file_with(&[0; 4096])).unwrap();
+        assert!(Overlay::new(image, file_with(b"x")).is_err());
     }
 
     #[test]
     fn stays_inside_the_disk() {
-        let mut disk = Overlay::new(file_with(&[7; 8192]), tempfile::tempfile().unwrap()).unwrap();
+        let mut disk = disk_with(&[7; 8192]);
         assert!(disk.read_at(8191, &mut [0; 2]).is_err());
         assert!(disk.write_at(8191, &[0; 2]).is_err());
         assert!(disk.write_at(u64::MAX, &[0; 2]).is_err());
         assert!(disk.write_at(8192, &[]).is_ok());
     }
 
+    #[test]
+    fn a_layer_without_changes_is_not_kept() {
+        let mut disk = disk_with(&[7; 8192]);
+        for _ in 0..3 {
+            disk = Overlay::new(disk.freeze(), empty()).unwrap();
+        }
+        assert!(disk.image.layers.is_empty());
+        disk.write_at(0, b"x").unwrap();
+        assert_eq!(disk.freeze().layers.len(), 1);
+    }
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Write(usize, usize, u8),
+        Read(usize, usize),
+        /// Congela el disco y saca dos clones, que siguen junto a los demás.
+        Fork,
+    }
+
+    fn steps() -> impl Strategy<Value = Vec<(prop::sample::Index, Step)>> {
+        let range = || (0usize..70_000, 1usize..20_000);
+        let step = prop_oneof![
+            4 => (range(), any::<u8>()).prop_map(|((offset, len), value)| Step::Write(offset, len, value)),
+            2 => range().prop_map(|(offset, len)| Step::Read(offset, len)),
+            1 => Just(Step::Fork),
+        ];
+        prop::collection::vec((any::<prop::sample::Index>(), step), 1..24)
+    }
+
     proptest! {
-        /// Se comporta como un vector de bytes, y la base queda como estaba.
+        /// Cada disco se comporta como su propio vector de bytes, y la base queda como estaba.
         #[test]
-        fn behaves_like_plain_bytes(
-            writes in prop::collection::vec((0usize..70_000, 1usize..20_000, any::<u8>()), 1..12),
-            reads in prop::collection::vec((0usize..70_000, 1usize..20_000), 1..8),
-        ) {
+        fn every_clone_behaves_like_its_own_bytes(steps in steps()) {
             let original: Vec<u8> = (0..17 * 4096u32).map(|n| (n / 7) as u8).collect();
             let base = file_with(&original);
-            let mut disk = Overlay::new(base.try_clone().unwrap(), tempfile::tempfile().unwrap()).unwrap();
-            let mut model = original.clone();
-            for (offset, len, value) in writes {
-                let end = (offset + len).min(model.len());
-                let start = offset.min(end);
-                disk.write_at(start as u64, &vec![value; end - start]).unwrap();
-                model[start..end].fill(value);
+            let image = Image::new(base.try_clone().unwrap()).unwrap();
+            let mut disks = vec![(Overlay::new(image, empty()).unwrap(), original.clone())];
+            for (which, step) in steps {
+                let which = which.index(disks.len());
+                let limit = |offset: usize, len: usize| {
+                    let end = (offset + len).min(original.len());
+                    offset.min(end)..end
+                };
+                let (disk, model) = &mut disks[which];
+                match step {
+                    Step::Write(offset, len, value) => {
+                        let range = limit(offset, len);
+                        disk.write_at(range.start as u64, &vec![value; range.len()]).unwrap();
+                        model[range].fill(value);
+                    }
+                    Step::Read(offset, len) => {
+                        let range = limit(offset, len);
+                        let mut out = vec![0; range.len()];
+                        disk.read_at(range.start as u64, &mut out).unwrap();
+                        prop_assert_eq!(&out, &model[range]);
+                    }
+                    Step::Fork => {
+                        let (disk, model) = disks.swap_remove(which);
+                        let image = disk.freeze();
+                        for _ in 0..2 {
+                            let clone = Overlay::new(image.clone(), empty()).unwrap();
+                            disks.push((clone, model.clone()));
+                        }
+                    }
+                }
             }
-            for (offset, len) in reads {
-                let end = (offset + len).min(model.len());
-                let start = offset.min(end);
-                let mut out = vec![0; end - start];
-                disk.read_at(start as u64, &mut out).unwrap();
-                prop_assert_eq!(&out, &model[start..end]);
+            for (disk, model) in &disks {
+                prop_assert_eq!(&contents(disk), model);
             }
             let mut untouched = vec![0; original.len()];
             base.read_exact_at(&mut untouched, 0).unwrap();

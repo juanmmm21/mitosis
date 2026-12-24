@@ -3,11 +3,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use mt_protocol::{AGENT_PORT, Client, ClientError, Command, ExitStatus, Output, READY_PORT};
-use mt_vm::{Config, Connector, Error, Initramfs, Machine, Outcome, Overlay, Vsock, VsockPorts};
+use mt_vm::{
+    Config, Connector, Error, Fresh, Image, Initramfs, Machine, Outcome, Overlay, Template, Vsock,
+    VsockPorts,
+};
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -150,8 +153,8 @@ fn a_program_goes_on_where_it_was_after_freezing() {
         let total = console.0.lock().unwrap().len();
         assert!(total > written, "the guest made no progress");
         written = total;
-        let frozen = machine.freeze().unwrap();
-        machine = Machine::resume(frozen, None, console.clone()).unwrap();
+        let template = machine.freeze().unwrap();
+        machine = Machine::from_template(&template, Fresh::default(), console.clone()).unwrap();
     }
     let bytes = console.0.lock().unwrap();
     let wrong = (0usize..).zip(bytes.iter()).find(|(n, b)| **b != *n as u8);
@@ -175,7 +178,8 @@ fn the_serial_port_keeps_its_registers_after_freezing() {
     let outcome = run_for(&mut machine, Duration::from_millis(50));
     assert_eq!(outcome.unwrap(), Outcome::Interrupted);
     let console = Console::default();
-    let mut machine = Machine::resume(machine.freeze().unwrap(), None, console.clone()).unwrap();
+    let template = machine.freeze().unwrap();
+    let mut machine = Machine::from_template(&template, Fresh::default(), console.clone()).unwrap();
     let outcome = run_for(&mut machine, Duration::from_millis(50));
     assert_eq!(outcome.unwrap(), Outcome::Interrupted);
     let text = console.text();
@@ -250,7 +254,9 @@ fn linux_reads_the_partition_table_of_its_disk() {
     base.write_all_at(&entry, 446).unwrap();
     base.write_all_at(&[0x55, 0xaa], 510).unwrap();
     let layer = tempfile::tempfile().unwrap();
-    let text = boot_linux(Some(Overlay::new(base, layer).unwrap()));
+    let text = boot_linux(Some(
+        Overlay::new(Image::new(base).unwrap(), layer).unwrap(),
+    ));
     assert!(
         text.contains("[vda] 1024 4096-byte logical blocks"),
         "{text}"
@@ -265,7 +271,7 @@ fn linux_runs_from_the_base_image_without_changing_it() {
     let before = base.metadata().unwrap();
     let layer = tempfile::tempfile().unwrap();
     let text = boot_linux(Some(
-        Overlay::new(base, layer.try_clone().unwrap()).unwrap(),
+        Overlay::new(Image::new(base).unwrap(), layer.try_clone().unwrap()).unwrap(),
     ));
     assert!(text.contains("mitosis: init ready on disk"), "{text}");
     assert!(!text.contains("EXT4-fs error"), "{text}");
@@ -288,7 +294,7 @@ fn channel() -> (Vsock, Connector) {
 /// Una máquina con disco y canal; hay que ponerla en marcha para que el agente conteste.
 fn machine_with_agent() -> (Machine<Console>, Connector) {
     let base = std::fs::File::open(path("MITOSIS_DISK")).unwrap();
-    let disk = Overlay::new(base, tempfile::tempfile().unwrap()).unwrap();
+    let disk = Overlay::new(Image::new(base).unwrap(), tempfile::tempfile().unwrap()).unwrap();
     let (vsock, connector) = channel();
     let initramfs = Initramfs::with_init(&input("MITOSIS_INIT")).unwrap();
     let machine = Machine::linux(
@@ -329,6 +335,17 @@ fn files_go_in_and_come_out() {
     assert_eq!(guest.join().unwrap().unwrap(), Outcome::Interrupted);
     // Sin máquina no hay con quién hablar.
     assert!(connector.connect().is_err());
+}
+
+/// Un clon de una máquina con disco y canal.
+fn clone_of(template: &Template) -> (Machine<Console>, Connector) {
+    let (vsock, connector) = channel();
+    let fresh = Fresh {
+        layer: Some(tempfile::tempfile().unwrap()),
+        vsock: Some(vsock),
+    };
+    let machine = Machine::from_template(template, fresh, Console::default()).unwrap();
+    (machine, connector)
 }
 
 fn try_shell(connector: &Connector, script: &str) -> Result<String, ClientError> {
@@ -376,10 +393,10 @@ impl Line {
     }
 
     fn freeze_and_resume(&self, machine: Machine<Console>) -> Machine<Console> {
-        let (vsock, connector) = channel();
-        let frozen = machine.freeze().unwrap();
+        let template = machine.freeze().unwrap();
+        let (machine, connector) = clone_of(&template);
         *self.0.lock().unwrap() = connector;
-        Machine::resume(frozen, Some(vsock), Console::default()).unwrap()
+        machine
     }
 }
 
@@ -492,11 +509,101 @@ fn freezing_cuts_open_connections_on_both_sides() {
 
 #[test]
 #[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
-fn a_frozen_machine_with_a_channel_needs_another_one() {
+fn a_clone_needs_the_parts_its_template_had() {
     let (mut machine, _connector) = machine_with_agent();
     let outcome = run_for(&mut machine, Duration::from_millis(100));
     assert_eq!(outcome.unwrap(), Outcome::Interrupted);
-    let frozen = machine.freeze().unwrap();
-    let resumed = Machine::resume(frozen, None, Console::default());
-    assert!(matches!(resumed, Err(Error::ChannelMismatch)));
+    let template = machine.freeze().unwrap();
+    let clone = |layer: bool, vsock: bool| {
+        let fresh = Fresh {
+            layer: layer.then(|| tempfile::tempfile().unwrap()),
+            vsock: vsock.then(|| channel().0),
+        };
+        Machine::from_template(&template, fresh, Console::default()).map(|_| ())
+    };
+    assert!(matches!(clone(true, false), Err(Error::PartMismatch(_))));
+    assert!(matches!(clone(false, true), Err(Error::PartMismatch(_))));
+    clone(true, true).unwrap();
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_template_takes_no_parts_it_did_not_have() {
+    let code = [0xeb, 0xfe]; // jmp a sí mismo
+    let mut machine = Machine::bare(bare_config(), &code, Console::default()).unwrap();
+    let outcome = run_for(&mut machine, Duration::from_millis(20));
+    assert_eq!(outcome.unwrap(), Outcome::Interrupted);
+    let template = machine.freeze().unwrap();
+    let fresh = Fresh {
+        layer: Some(tempfile::tempfile().unwrap()),
+        vsock: None,
+    };
+    let clone = Machine::from_template(&template, fresh, Console::default());
+    assert!(matches!(clone, Err(Error::PartMismatch(_))));
+}
+
+/// Pone la máquina en marcha mientras dura `work`, y la devuelve parada con lo que haya dado.
+fn run_while<T: Send>(
+    mut machine: Machine<Console>,
+    work: impl FnOnce() -> T + Send,
+) -> (Machine<Console>, T) {
+    let kicker = machine.kicker();
+    let result = thread::scope(|scope| {
+        let work = scope.spawn(move || {
+            let result = work();
+            kicker.kick();
+            result
+        });
+        let outcome = run_for(&mut machine, Duration::from_secs(20));
+        assert_eq!(outcome.unwrap(), Outcome::Interrupted);
+        work.join().unwrap()
+    });
+    (machine, result)
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn clones_running_at_once_share_the_past_but_not_the_present() {
+    // En /dev/shm, que solo es memoria, y en el disco.
+    const READ: &str = "cat /dev/shm/note /srv/note";
+    let (machine, connector) = machine_with_agent();
+    let (machine, _) = run_while(machine, || {
+        try_shell(&connector, "echo past | tee /dev/shm/note > /srv/note").unwrap()
+    });
+    let template = machine.freeze().unwrap();
+
+    // Ninguno vuelve a leer hasta que todos han escrito.
+    let written = Arc::new(Barrier::new(4));
+    let clones: Vec<_> = (0..4)
+        .map(|number| {
+            let written = Arc::clone(&written);
+            let (machine, connector) = clone_of(&template);
+            thread::spawn(move || {
+                run_while(machine, || {
+                    let before = try_shell(&connector, READ).unwrap();
+                    let write = format!("echo {number} | tee /dev/shm/note > /srv/note; sync");
+                    try_shell(&connector, &write).unwrap();
+                    written.wait();
+                    // Sin caché que tape el disco.
+                    let read = format!("echo 3 > /proc/sys/vm/drop_caches; {READ}");
+                    (before, try_shell(&connector, &read).unwrap())
+                })
+            })
+        })
+        .collect();
+    let mut stopped = Vec::new();
+    for (number, clone) in clones.into_iter().enumerate() {
+        let (machine, (before, after)) = clone.join().unwrap();
+        assert_eq!(before, "past\npast\n");
+        assert_eq!(after, format!("{number}\n{number}\n"));
+        stopped.push(machine);
+    }
+
+    // Un clon también sirve de plantilla, y la primera sigue como estaba.
+    let second = stopped.remove(2).freeze().unwrap();
+    for (template, expected) in [(&second, "2\n2\n"), (&template, "past\npast\n")] {
+        let (machine, connector) = clone_of(template);
+        let (_, text) = run_while(machine, || try_shell(&connector, READ).unwrap());
+        assert_eq!(text, expected);
+    }
 }

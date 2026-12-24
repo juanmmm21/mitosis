@@ -24,8 +24,12 @@ pub enum Error {
         #[source]
         source: QueueError,
     },
-    #[error("a machine frozen with a channel needs a new one, and only then")]
-    ChannelMismatch,
+    #[error("a clone needs a new {0} if its template had one, and only then")]
+    PartMismatch(&'static str),
+    #[error("starting the layer of a cloned disk failed: {0}")]
+    Layer(#[source] io::Error),
+    #[error("the guest memory is still in use")]
+    MemoryInUse,
     #[error("waiting on the guest channel failed: {0}")]
     Channel(#[source] io::Error),
     #[error("the vCPU stopped: {reason}\n{registers}")]

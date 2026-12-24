@@ -12,6 +12,6 @@ mod mp_table;
 pub use dump::RegisterDump;
 pub use error::{Error, Result};
 pub use initramfs::Initramfs;
-pub use machine::{Config, Frozen, Machine, Outcome};
-pub use mt_devices::{Connector, Overlay, Vsock, VsockPorts};
+pub use machine::{Config, Fresh, Machine, Outcome, Template};
+pub use mt_devices::{Connector, Image, Overlay, Vsock, VsockPorts};
 pub use mt_kvm::Kicker;
