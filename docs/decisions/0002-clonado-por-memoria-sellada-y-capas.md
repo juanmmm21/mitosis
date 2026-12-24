@@ -26,10 +26,10 @@ El camino 3.
 - **Clonar**: proceso nuevo, `memfd` mapeado `MAP_PRIVATE | MAP_NORESERVE`, máquina KVM nueva y
   estado restaurado. Solo ocupa memoria lo que el clon escribe.
 - **Clonar un clon**: su RAM es plantilla más páginas privadas, así que congelarlo sí copia: se
-  escribe un `memfd` nuevo completo. Se empieza por esta versión simple; guardar solo diferencias
+  escribe un `memfd` nuevo con todo lo usado; lo que nadie ha tocado se queda como hueco. Se empieza por esta versión simple; guardar solo diferencias
   queda para cuando las medidas lo pidan.
 - **Disco**: una imagen base de solo lectura y capas encima. Congelar cierra la capa actual y cada
-  clon abre una vacía. La capa va por bloques de 4 KiB con un mapa de qué bloque está dentro. No se
+  clon abre una vacía; si nadie escribió en ella, no se guarda. La capa va por bloques de 4 KiB con un mapa de qué bloque está dentro. No se
   usan reflinks porque ext4 no los tiene.
 - Memoria y disco se congelan en el mismo instante, con las colas vacías: la caché de páginas del
   invitado y su disco siempre cuadran.
@@ -76,7 +76,15 @@ En el PC de desarrollo (Ryzen 7 7700X, kernel 7.0), con un `memfd` de 512 MiB es
 - 20 mapas que escriben 10 MiB cada uno ocupan 200 MiB, no 10 GiB, y no se ven entre sí;
 - sobre el `memfd` sellado ya no se puede crear un mapa compartido escribible.
 
-Falta comprobarlo con vCPU de verdad: es la Fase 3.
+Comprobado después con máquinas de verdad: cuatro clones de un Linux en marcha, corriendo a la vez, ven
+lo que había antes de congelar y nunca lo que escriben los otros, ni en memoria ni en disco.
+
+**Lo que aquella prueba no vio**, porque tenía el `memfd` escrito entero: cuando un clon lee o escribe
+una página que la plantilla nunca había usado, el kernel la reserva también en la plantilla, llena de
+ceros, aunque esté sellada. El contenido no cambia, pero la memoria nueva cuesta el doble la primera vez.
+Se paga una vez por página y no por clon: tres clones que escriben los mismos 16 MiB dejan 16 en la
+plantilla, no 48. La plantilla puede crecer así hasta la RAM entera de la máquina, y el tope de cada
+familia tiene que contar con ello.
 
 ## Consecuencias
 
