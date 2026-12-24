@@ -12,9 +12,14 @@ use crate::sys::{
 use crate::vcpu::Vcpu;
 use crate::vm::Vm;
 use crate::{ioctl, ioctl_get, ioctl_set};
+use serde::{Deserialize, Serialize};
+use serde_big_array::BigArray;
 
 /// Lo que KVM sabe de una máquina parada, sin su memoria. Solo vale en el mismo equipo.
-#[derive(Clone, Debug)]
+///
+/// Puede venir de otro proceso sin más comprobaciones que las de [`Vm::restore`]: los tamaños los mira
+/// él y los valores, KVM.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VmState {
     vcpu: VcpuState,
     irqchips: [IrqChip; 3],
@@ -22,15 +27,17 @@ pub struct VmState {
     clock: ClockData,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct VcpuState {
     cpuid: Vec<CpuidEntry>,
     regs: Regs,
     special: SpecialRegs,
+    #[serde(with = "BigArray")]
     extended_control: ExtendedControlRegs,
     vector: Vec<u64>,
     debug: DebugRegs,
     msrs: Vec<MsrEntry>,
+    #[serde(with = "BigArray")]
     lapic: LapicState,
     activity: u32,
     events: VcpuEvents,
@@ -233,6 +240,9 @@ mod tests {
         before.vcpu.lapic[0xf0 / 8] = 0x1ff;
         before.vcpu.activity = 3;
         before.vcpu.events.nmi[2] = 1;
+        // Como si viniera de otro proceso.
+        let bytes = postcard::to_stdvec(&before).unwrap();
+        let before: VmState = postcard::from_bytes(&bytes).unwrap();
 
         let (other_vm, mut other) = machine(&kvm);
         other_vm.restore(&mut other, &before).unwrap();

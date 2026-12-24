@@ -1,6 +1,8 @@
 //! Estructuras y números de `ioctl` de KVM para x86_64, declarados a mano (ADR 0001).
 //! Los tests comparan tamaños y desplazamientos con los de `<linux/kvm.h>`.
 
+use serde::{Deserialize, Serialize};
+use serde_big_array::BigArray;
 use std::mem::size_of;
 
 pub const API_VERSION: i32 = 12;
@@ -13,7 +15,7 @@ pub(crate) const MAX_MSR_ENTRIES: usize = 256;
 pub(crate) const MAX_MSR_INDICES: usize = 1024;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Regs {
     pub rax: u64,
     pub rbx: u64,
@@ -36,7 +38,7 @@ pub struct Regs {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
     pub base: u64,
     pub limit: u32,
@@ -54,7 +56,7 @@ pub struct Segment {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DescriptorTable {
     pub base: u64,
     pub limit: u16,
@@ -62,7 +64,7 @@ pub struct DescriptorTable {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecialRegs {
     pub cs: Segment,
     pub ds: Segment,
@@ -85,7 +87,7 @@ pub struct SpecialRegs {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuidEntry {
     pub function: u32,
     pub index: u32,
@@ -98,7 +100,7 @@ pub struct CpuidEntry {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MsrEntry {
     pub index: u32,
     pub reserved: u32,
@@ -142,15 +144,16 @@ pub(crate) type ExtendedControlRegs = [u64; 49];
 pub(crate) type PitState = [u64; 14];
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct IrqChip {
     pub id: u32,
     pub padding: u32,
+    #[serde(with = "BigArray")]
     pub state: [u64; 64],
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct VcpuEvents {
     pub exception: [u8; 4],
     pub exception_error_code: u32,
@@ -166,7 +169,7 @@ pub(crate) struct VcpuEvents {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ClockData {
     pub clock: u64,
     pub flags: u32,

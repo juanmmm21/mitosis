@@ -11,7 +11,12 @@ publish.workspace = true
 
 [dependencies]
 libc.workspace = true
+serde.workspace = true
+serde-big-array.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+postcard.workspace = true
 
 # El único crate con unsafe (ADR 0001): no hereda el forbid del workspace.
 [lints.rust]

@@ -2,7 +2,7 @@ use crate::error::{Error, Result};
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
@@ -15,6 +15,10 @@ const PAGE_PRESENT: u64 = 1 << 63;
 const PAGE_SWAPPED: u64 = 1 << 62;
 const PAGE_OF_FILE: u64 = 1 << 61;
 const PAGE_ENTRY_SIZE: usize = size_of::<u64>();
+
+/// Ni escribir, ni cambiar de tamaño, ni poner más sellos.
+const SEALS: libc::c_int =
+    libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
 
 /// RAM del invitado, en un `memfd` que admite sellos para poder congelarla después (ADR 0002).
 ///
@@ -84,10 +88,8 @@ impl GuestMemory {
         let (fd, len) = (Arc::clone(&whole.fd), whole.len);
         // El kernel no sella un fichero mientras quede un mapa que pueda escribirlo.
         drop(whole);
-        let seals =
-            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
         // SAFETY: descriptor válido y argumento entero.
-        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, SEALS) } < 0 {
             return Err(Error::last_os("sealing guest memory"));
         }
         Ok(SealedMemory { fd, len })
@@ -217,6 +219,33 @@ impl Drop for GuestMemory {
 }
 
 impl SealedMemory {
+    /// La memoria de una plantilla que llega de otro proceso. Sin los sellos no se acepta: quien la
+    /// mandó podría cambiarla, o encogerla y tumbar a quien la tenga mapeada.
+    pub fn from_fd(fd: OwnedFd) -> Result<Self> {
+        // SAFETY: descriptor válido y sin argumento.
+        let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+        // Con otra clase de fichero la llamada falla: tampoco está sellado.
+        if seals < 0 || seals & SEALS != SEALS {
+            return Err(Error::UnsealedMemory);
+        }
+        let file = File::from(fd);
+        let size = file
+            .metadata()
+            .map_err(|source| Error::Os {
+                operation: "measuring guest memory",
+                source,
+            })?
+            .len();
+        let len = usize::try_from(size).map_err(|_| Error::MemorySize(size))?;
+        if size == 0 || !size.is_multiple_of(PAGE_SIZE) {
+            return Err(Error::MemorySize(size));
+        }
+        Ok(Self {
+            fd: Arc::new(file.into()),
+            len,
+        })
+    }
+
     /// La memoria de un clon: empieza igual que esta y solo ocupa lo que cambie.
     pub fn fork(&self) -> Result<GuestMemory> {
         Ok(GuestMemory {
@@ -230,6 +259,12 @@ impl SealedMemory {
     #[must_use]
     pub fn size(&self) -> u64 {
         self.len as u64
+    }
+}
+
+impl AsFd for SealedMemory {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
     }
 }
 
@@ -323,6 +358,26 @@ mod tests {
         assert!(file.write_at(b"x", 0).is_err());
         assert!(file.set_len(0).is_err());
         assert!(file.set_len(2 * MIB).is_err());
+    }
+
+    #[test]
+    fn only_sealed_memory_is_accepted_from_others() {
+        let memory = GuestMemory::new(MIB).unwrap();
+        memory.write(4096, b"same").unwrap();
+        let unsealed = memory.fd.try_clone().unwrap();
+        assert!(matches!(
+            SealedMemory::from_fd(unsealed),
+            Err(Error::UnsealedMemory)
+        ));
+        let sealed = memory.seal().unwrap();
+        let received = SealedMemory::from_fd(sealed.as_fd().try_clone_to_owned().unwrap()).unwrap();
+        assert_eq!(received.size(), MIB);
+        assert_eq!(read(&received.fork().unwrap(), 4096), *b"same");
+        let other = File::open("/dev/null").unwrap();
+        assert!(matches!(
+            SealedMemory::from_fd(other.into()),
+            Err(Error::UnsealedMemory)
+        ));
     }
 
     #[test]

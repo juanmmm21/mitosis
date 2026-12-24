@@ -14,6 +14,8 @@ pub enum Error {
     MissingCapability(&'static str),
     #[error("guest memory size {0} is not a positive multiple of 4096")]
     MemorySize(u64),
+    #[error("the received guest memory is not sealed, so it could still change")]
+    UnsealedMemory,
     #[error("guest range {address:#x}+{len:#x} is outside its memory")]
     OutOfBounds { address: u64, len: u64 },
     #[error("too many cpuid entries: {0}")]
