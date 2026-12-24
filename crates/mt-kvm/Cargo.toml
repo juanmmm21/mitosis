@@ -1,0 +1,23 @@
+[package]
+name = "mt-kvm"
+description = "KVM ioctls and guest memory behind a safe interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+thiserror.workspace = true
+
+# El único crate con unsafe (ADR 0001): no hereda el forbid del workspace.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"

@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = ["crates/mt-kvm"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+authors = ["juanmmm21"]
+repository = "https://github.com/juanmmm21/mitosis"
+publish = false
+
+[workspace.dependencies]
+mt-kvm = { path = "crates/mt-kvm" }
+mt-devices = { path = "crates/mt-devices" }
+mt-vm = { path = "crates/mt-vm" }
+libc = "0.2"
+rustix = { version = "1", features = ["mount", "system"] }
+thiserror = "2"
+clap = { version = "4.6", features = ["derive"] }
+proptest = "1.12"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
