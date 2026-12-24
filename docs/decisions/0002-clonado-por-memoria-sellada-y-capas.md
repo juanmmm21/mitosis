@@ -39,8 +39,8 @@ El camino 3.
 ## El supervisor y los procesos
 
 - **Cada máquina, también la primera, corre en un proceso propio**: el mismo ejecutable con una orden
-  interna. Recibe ya abierto todo lo que usa, salvo `/dev/kvm`, y arranca sin las variables de entorno
-  del supervisor, donde puede haber claves.
+  interna. Recibe ya abierto todo lo que usa, salvo `/dev/kvm` y su mapa de páginas, y arranca sin las
+  variables de entorno del supervisor, donde puede haber claves. También las que lanza `mitosis run`.
 - Hablan por un socket Unix heredado como entrada estándar: así no hace falta `unsafe` para pasarlo ni
   hay un socket con nombre al que se conecte otro. Un mensaje lleva la longitud, los descriptores y el
   contenido en `postcard`.
@@ -48,8 +48,8 @@ El camino 3.
   de tamaño y de tiempo; la memoria solo se acepta con todos los sellos y las capas, abiertas solo para
   leer; los registros de los dispositivos se validan como si los escribiera el invitado.
 - **El proceso muere antes de que su plantilla se use**, para que no quede quien tenga abierta la capa
-  para escribir. Hasta la Fase 4, uno tomado por el invitado aún podría reabrir por `/proc` una capa
-  que comparte: eso lo cierra Landlock.
+  para escribir. Tampoco puede reabrir por `/proc` una capa que comparte: lo impide su jaula (ADR 0003).
+  Por eso la capa nueva le llega abierta dos veces, para escribirla y para entregarla al congelar.
 - Si muere el supervisor, el socket se corta y cada proceso acaba con su máquina.
 - En un mensaje caben 253 descriptores, así que una plantilla no pasa de unas 250 capas de disco.
 
@@ -135,6 +135,11 @@ tandas. Tiempos: 20 arranques y 100 clones por tanda, uno detrás de otro y con 
 
 La memoria es la que el kernel cobra al cgroup de las máquinas, sin caché de disco. Parado, un clon casi no
 cuesta: cuántos caben lo decide lo que escriba cada uno, y eso con compilaciones de verdad está sin medir.
+
+**Lo que cuesta la jaula** (ADR 0003), en cuatro tandas intercaladas del mismo rato, dos sin ella y dos con
+ella: el clon está listo igual de pronto (3,2 y 3,3 ms, frente a 3,2 y 3,3) y contesta a su primera orden a
+los 5,3 ms en vez de a los 4,8. Arrancar, congelar y la memoria por clon no cambian más de lo que varían solos.
+Estos tiempos son de otro momento que los de arriba: no valen para compararse con ellos.
 
 ## Consecuencias
 
