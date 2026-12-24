@@ -20,6 +20,8 @@ enum StartError {
     Machine(#[from] mt_vm::Error),
     #[error("reading the {0}: {1}")]
     File(&'static str, #[source] io::Error),
+    #[error("the {0} does not fit in the memory of the machine")]
+    TooLarge(&'static str),
     #[error("opening the channel with the agent: {0}")]
     Channel(#[source] io::Error),
     #[error("the first request has to create the machine and bring its files")]
@@ -111,8 +113,8 @@ fn start(
         } => {
             let [kernel, init, base, writable, read_only] =
                 <[OwnedFd; 5]>::try_from(files).map_err(|_| StartError::Request)?;
-            let kernel = read("kernel", kernel)?;
-            let initramfs = Initramfs::with_init(&read("init", init)?)?.finish()?;
+            let kernel = read("kernel", kernel, memory)?;
+            let initramfs = Initramfs::with_init(&read("init", init, memory)?)?.finish()?;
             let disk = Image::new(base.into())
                 .and_then(|image| Overlay::new(image, blank(writable, read_only)))
                 .map_err(|error| StartError::File("disk", error))?;
@@ -156,10 +158,16 @@ fn blank(writable: OwnedFd, read_only: OwnedFd) -> BlankLayer {
     }
 }
 
-fn read(name: &'static str, file: OwnedFd) -> Result<Vec<u8>, StartError> {
+/// Lee un fichero que tiene que caber en la memoria de la máquina. Si no, se niega antes de llenar la de
+/// aquí: basta con equivocarse y dar una imagen de disco por kernel.
+fn read(name: &'static str, file: OwnedFd, limit: u64) -> Result<Vec<u8>, StartError> {
     let mut contents = Vec::new();
-    File::from(file)
+    let read = File::from(file)
+        .take(limit.saturating_add(1))
         .read_to_end(&mut contents)
         .map_err(|error| StartError::File(name, error))?;
+    if read as u64 > limit {
+        return Err(StartError::TooLarge(name));
+    }
     Ok(contents)
 }

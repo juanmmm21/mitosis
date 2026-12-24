@@ -205,18 +205,25 @@ fn every_thread_of_every_machine_is_caged() {
 #[test]
 #[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
 fn a_machine_that_cannot_start_says_why() {
-    let refused = supervisor().boot(Boot {
-        // No es un kernel.
-        kernel: &path("MITOSIS_DISK"),
-        init: &path("MITOSIS_INIT"),
-        disk: &path("MITOSIS_DISK"),
-        memory: 128 << 20,
-        command_line: "",
-        verbose: false,
-    });
-    match refused {
-        Err(Error::Refused(reason)) => assert!(reason.contains("vmlinux"), "{reason}"),
-        other => panic!("{other:?}"),
+    let not_a_kernel = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(&not_a_kernel, "nothing like it").unwrap();
+    let disk = path("MITOSIS_DISK");
+    for (kernel, expected) in [
+        (not_a_kernel.path(), "vmlinux"),
+        (&disk, "kernel does not fit"),
+    ] {
+        let refused = supervisor().boot(Boot {
+            kernel,
+            init: &path("MITOSIS_INIT"),
+            disk: &disk,
+            memory: 128 << 20,
+            command_line: "",
+            verbose: false,
+        });
+        match refused {
+            Err(Error::Refused(reason)) => assert!(reason.contains(expected), "{reason}"),
+            other => panic!("{other:?}"),
+        }
     }
 }
 
