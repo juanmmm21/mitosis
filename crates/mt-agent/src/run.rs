@@ -418,9 +418,13 @@ mod tests {
         handle.join().unwrap();
         assert!(start.elapsed() < Duration::from_secs(10));
         let pid = String::from_utf8(pid).unwrap();
-        // Un zombi sigue teniendo carpeta en /proc: lo que no puede es seguir durmiendo.
-        let state = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
-        assert!(state.map_or(true, |state| state.contains(") Z ")));
+        let stat = format!("/proc/{}/stat", pid.trim());
+        // La señal ya está enviada, pero el nieto muere a su ritmo; y si nadie lo recoge, queda como
+        // zombi.
+        while std::fs::read_to_string(&stat).is_ok_and(|state| !state.contains(") Z ")) {
+            assert!(start.elapsed() < Duration::from_secs(10), "still running");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
