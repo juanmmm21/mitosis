@@ -133,6 +133,7 @@ fn a_machine_without_an_agent_cannot_be_told_apart() {
         memory: 2 << 20,
         disk: None,
         vsock: None,
+        net: None,
     };
     let code = [0xeb, 0xfe]; // jmp a sí mismo
     let mut machine =

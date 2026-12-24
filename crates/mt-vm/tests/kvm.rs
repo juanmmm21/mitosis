@@ -2,10 +2,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use mt_protocol::{AGENT_PORT, Client, ClientError, Command, ExitStatus, Output, READY_PORT};
+use mt_protocol::{
+    AGENT_PORT, Client, ClientError, Command, ExitStatus, GATEWAY_ADDRESS, Output, READY_PORT,
+};
 use mt_vm::{
-    BlankLayer, Config, Connector, Error, Fresh, Host, Image, Initramfs, Machine, Outcome, Overlay,
-    Template, Vsock, VsockPorts,
+    BlankLayer, Config, Connector, Error, Fresh, Host, Image, Initramfs, Machine, Net, Outcome,
+    Overlay, Template, Vsock, VsockPorts,
 };
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
@@ -69,6 +71,7 @@ fn bare_config() -> Config {
         memory: 4 * MIB,
         disk: None,
         vsock: None,
+        net: None,
     }
 }
 
@@ -232,6 +235,7 @@ fn boot_linux(disk: Option<Overlay>) -> String {
             memory: 128 * MIB,
             disk,
             vsock: None,
+            net: None,
         },
         &input("MITOSIS_KERNEL"),
         &initramfs,
@@ -320,6 +324,7 @@ fn machine_with_agent() -> (Machine<Console>, Connector) {
             memory: 128 * MIB,
             disk: Some(disk),
             vsock: Some(vsock),
+            net: Some(Net::new(GATEWAY_ADDRESS)),
         },
         &input("MITOSIS_KERNEL"),
         &initramfs.finish().unwrap(),

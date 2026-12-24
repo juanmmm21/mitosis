@@ -5,6 +5,7 @@ use mt_devices::virtio::MmioState;
 use mt_devices::{Image, ImageState, SerialState, VsockState};
 use mt_kvm::{SealedMemory, VmState};
 use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 /// Una máquina congelada de la que se sacan clones. No cambia nunca: ni su memoria ni su disco.
@@ -28,6 +29,7 @@ pub struct TemplateState {
 enum DeviceState {
     Disk(MmioState, ImageState),
     Channel(MmioState, VsockState),
+    Network(MmioState, Ipv4Addr),
 }
 
 impl Template {
@@ -43,6 +45,9 @@ impl Template {
             }
             FrozenDevice::Channel(registers, state) => {
                 DeviceState::Channel(registers.clone(), state.clone())
+            }
+            FrozenDevice::Network(registers, gateway) => {
+                DeviceState::Network(registers.clone(), *gateway)
             }
         });
         let state = TemplateState {
@@ -73,6 +78,9 @@ impl Template {
                     FrozenDevice::Disk(registers, image.map_err(Error::Layer)?)
                 }
                 DeviceState::Channel(registers, state) => FrozenDevice::Channel(registers, state),
+                DeviceState::Network(registers, gateway) => {
+                    FrozenDevice::Network(registers, gateway)
+                }
             });
         }
         if files.next().is_some() {

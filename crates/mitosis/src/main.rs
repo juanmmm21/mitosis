@@ -169,7 +169,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Arranca sin disco ni canal y cuenta lo que tarda en apagarse desde que se empieza a crear.
+/// Arranca sin disco, canal ni red y cuenta lo que tarda en apagarse desde que se empieza a crear.
 fn boot(args: &MachineArgs) -> Result<u8, Error> {
     let kernel = read(&args.kernel)?;
     let initramfs = Initramfs::with_init(&read(&args.init)?)?.finish()?;
@@ -177,6 +177,7 @@ fn boot(args: &MachineArgs) -> Result<u8, Error> {
         memory: args.memory_size(),
         disk: None,
         vsock: None,
+        net: None,
     };
     let start = Instant::now();
     let host = Host::open()?;

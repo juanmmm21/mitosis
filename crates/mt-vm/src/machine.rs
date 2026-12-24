@@ -4,7 +4,7 @@ use crate::dump::RegisterDump;
 use crate::error::{Error, Result};
 use crate::template::Template;
 use mt_devices::virtio::{Mmio, QueueError};
-use mt_devices::{BlankLayer, Block, Overlay, Serial, Vsock, Waker};
+use mt_devices::{BlankLayer, Block, Net, Overlay, Serial, Vsock, Waker};
 use mt_kvm::{Exit, GuestMemory, Kicker, Kvm, PageMap, Vcpu, Vm};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +41,8 @@ pub struct Config {
     pub disk: Option<Overlay>,
     /// Canal con el agente del invitado.
     pub vsock: Option<Vsock>,
+    /// Aparece como `eth0`.
+    pub net: Option<Net>,
 }
 
 /// Cómo acabó una ejecución que no falló.
@@ -147,6 +149,9 @@ impl<W: Write> Machine<W> {
             Some(vsock) => Some(Channel::attach(&mut bus, Mmio::new(vsock))?),
             None => None,
         };
+        if let Some(net) = config.net {
+            bus.attach(Device::Network(Mmio::new(net)))?;
+        }
         load(&mut vcpu, &memory, &bus)?;
         Ok(Self {
             vcpu,
@@ -218,6 +223,11 @@ impl<W: Write> Machine<W> {
                         .and_then(|vsock| Mmio::restore(vsock, registers, &memory))
                         .map_err(in_device("vsock"))?;
                     channel = Some(Channel::attach(&mut bus, vsock)?);
+                }
+                FrozenDevice::Network(registers, gateway) => {
+                    let net = Mmio::restore(Net::new(gateway), registers, &memory)
+                        .map_err(in_device("network card"))?;
+                    bus.attach(Device::Network(net))?;
                 }
             }
         }

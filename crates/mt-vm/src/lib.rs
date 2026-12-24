@@ -14,6 +14,6 @@ pub use dump::RegisterDump;
 pub use error::{Error, Result};
 pub use initramfs::Initramfs;
 pub use machine::{Config, Fresh, Host, Machine, Outcome};
-pub use mt_devices::{BlankLayer, Connector, Image, Overlay, Vsock, VsockPorts};
+pub use mt_devices::{BlankLayer, Connector, Image, Net, Overlay, Vsock, VsockPorts};
 pub use mt_kvm::{Child, Error as KvmError, Kicker, enclose, spawn};
 pub use template::{Template, TemplateState};

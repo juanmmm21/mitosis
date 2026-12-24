@@ -2,8 +2,9 @@
 
 use crate::error::{Error, Result};
 use mt_devices::virtio::{Mmio, MmioState, QueueError};
-use mt_devices::{BadAddress, Block, GuestRam, Image, Vsock, VsockState};
+use mt_devices::{BadAddress, Block, GuestRam, Image, Net, Vsock, VsockState};
 use mt_kvm::GuestMemory;
+use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Por encima de toda la RAM posible y por debajo de los controladores de interrupciones.
@@ -48,10 +49,11 @@ impl GuestRam for Ram {
     }
 }
 
-/// El disco solo lo toca el hilo de la vCPU; el canal tiene además el suyo.
+/// El disco y la red solo los toca el hilo de la vCPU; el canal tiene además el suyo.
 pub(crate) enum Device {
     Disk(Mmio<Block>),
     Channel(Arc<Mutex<Mmio<Vsock>>>),
+    Network(Mmio<Net>),
 }
 
 impl Device {
@@ -59,6 +61,7 @@ impl Device {
         match self {
             Self::Disk(_) => "disk",
             Self::Channel(_) => "vsock",
+            Self::Network(_) => "network card",
         }
     }
 
@@ -66,6 +69,7 @@ impl Device {
         match self {
             Self::Disk(disk) => disk.drain(ram),
             Self::Channel(channel) => lock(channel).drain(ram),
+            Self::Network(net) => net.drain(ram),
         }
     }
 }
@@ -75,6 +79,8 @@ impl Device {
 pub(crate) enum FrozenDevice {
     Disk(MmioState, Image),
     Channel(MmioState, VsockState),
+    /// Con la dirección de su puerta de enlace.
+    Network(MmioState, Ipv4Addr),
 }
 
 pub(crate) struct Bus {
@@ -141,6 +147,7 @@ impl Bus {
                     channel.device().save(),
                 ))
             }
+            Device::Network(net) => Ok(FrozenDevice::Network(net.save(), net.device().gateway())),
         });
         Ok((devices.collect::<Result<_>>()?, self.ram))
     }
@@ -165,6 +172,7 @@ impl Bus {
         match self.devices.get(index) {
             Some(Device::Disk(disk)) => disk.read(offset, data),
             Some(Device::Channel(channel)) => lock(channel).read(offset, data),
+            Some(Device::Network(net)) => net.read(offset, data),
             None => return false,
         }
         true
@@ -181,6 +189,7 @@ impl Bus {
         let result = match device {
             Device::Disk(disk) => disk.write(offset, data, &self.ram),
             Device::Channel(channel) => lock(channel).write(offset, data, &self.ram),
+            Device::Network(net) => net.write(offset, data, &self.ram),
         };
         let interrupt = result.map_err(|source| Error::Device {
             name: device.name(),
