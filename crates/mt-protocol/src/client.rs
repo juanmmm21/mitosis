@@ -1,0 +1,215 @@
+use crate::CHUNK_SIZE;
+use crate::message::{Command, ExitStatus, FromGuest, ToGuest};
+use crate::wire::{ProtocolError, read_message, write_message};
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+    #[error("the machine closed the connection")]
+    Closed,
+    #[error("the agent answered out of turn")]
+    Unexpected,
+    #[error("inside the machine: {0}")]
+    Refused(String),
+    #[error("handling the data failed: {0}")]
+    Local(#[source] io::Error),
+}
+
+/// Trozo de salida de un programa en marcha.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output<'a> {
+    Stdout(&'a [u8]),
+    Stderr(&'a [u8]),
+}
+
+/// Una petición al agente, por una conexión recién abierta.
+#[derive(Debug)]
+pub struct Client {
+    stream: UnixStream,
+}
+
+impl Client {
+    #[must_use]
+    pub fn new(stream: UnixStream) -> Self {
+        Self { stream }
+    }
+
+    /// Ejecuta un programa y entrega su salida según llega. Con `input` vacío, el programa ve su
+    /// entrada cerrada desde el principio.
+    pub fn run(
+        mut self,
+        command: Command,
+        input: Option<Box<dyn Read + Send>>,
+        mut output: impl FnMut(Output<'_>) -> io::Result<()>,
+    ) -> Result<ExitStatus, ClientError> {
+        write_message(&mut self.stream, &ToGuest::Run(command))?;
+        match input {
+            None => {
+                // Puede fallar si el programa ni llegó a arrancar; la respuesta dirá por qué.
+                let _ = write_message(&mut self.stream, &ToGuest::InputEnd);
+            }
+            Some(input) => {
+                let stream = self.stream.try_clone().map_err(ClientError::Local)?;
+                // Suelto a propósito: leer de un terminal no se puede cortar, y el programa puede
+                // acabar sin que nadie haya tecleado nada.
+                std::thread::spawn(move || {
+                    // Si el programa ya acabó, el fallo al escribir no le importa a nadie; el
+                    // resultado llega por el otro lado.
+                    let _ = send_input(input, &stream);
+                });
+            }
+        }
+        let status = loop {
+            match self.next()? {
+                FromGuest::Stdout(data) => output(Output::Stdout(&data)),
+                FromGuest::Stderr(data) => output(Output::Stderr(&data)),
+                FromGuest::Exited(status) => break status,
+                _ => return Err(ClientError::Unexpected),
+            }
+            .map_err(ClientError::Local)?;
+        };
+        // El hilo de la entrada guarda otra copia del socket: sin esto seguiría abierto.
+        let _ = self.stream.shutdown(Shutdown::Both);
+        Ok(status)
+    }
+
+    /// Copia un fichero del invitado a `output` y devuelve su tamaño. Quien llama pone el tope.
+    pub fn read_file(mut self, path: &[u8], output: &mut impl Write) -> Result<u64, ClientError> {
+        let path = path.to_vec();
+        write_message(&mut self.stream, &ToGuest::ReadFile { path })?;
+        let mut size = 0;
+        loop {
+            match self.next()? {
+                FromGuest::Data(data) => {
+                    output.write_all(&data).map_err(ClientError::Local)?;
+                    size += data.len() as u64;
+                }
+                FromGuest::Done => return Ok(size),
+                _ => return Err(ClientError::Unexpected),
+            }
+        }
+    }
+
+    /// Crea o sustituye un fichero del invitado, con las carpetas que falten.
+    pub fn write_file(
+        mut self,
+        path: &[u8],
+        mode: u32,
+        input: impl Read,
+    ) -> Result<(), ClientError> {
+        let path = path.to_vec();
+        write_message(&mut self.stream, &ToGuest::WriteFile { path, mode })?;
+        // Si falla a medias, el agente ya ha dicho por qué: eso es lo que hay que contar.
+        let sent = send_input(input, &self.stream);
+        match (self.next(), sent) {
+            (Ok(FromGuest::Done), sent) => sent,
+            (Ok(_), _) => Err(ClientError::Unexpected),
+            (Err(ClientError::Refused(reason)), _) => Err(ClientError::Refused(reason)),
+            (Err(_), Err(error)) | (Err(error), Ok(())) => Err(error),
+        }
+    }
+
+    fn next(&mut self) -> Result<FromGuest, ClientError> {
+        match read_message(&mut self.stream)? {
+            Some(FromGuest::Failed(reason)) => Err(ClientError::Refused(printable(&reason))),
+            Some(message) => Ok(message),
+            None => Err(ClientError::Closed),
+        }
+    }
+}
+
+fn send_input(mut input: impl Read, mut stream: &UnixStream) -> Result<(), ClientError> {
+    let mut buffer = vec![0; CHUNK_SIZE];
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) => return Ok(write_message(&mut stream, &ToGuest::InputEnd)?),
+            Ok(count) => {
+                write_message(&mut stream, &ToGuest::Input(buffer[..count].to_vec()))?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                // Cortar es la forma de que el otro lado no dé por bueno un envío a medias.
+                let _ = stream.shutdown(Shutdown::Both);
+                return Err(ClientError::Local(error));
+            }
+        }
+    }
+}
+
+/// El texto viene del invitado: sin secuencias que muevan el cursor ni cambien el terminal.
+fn printable(text: &str) -> String {
+    text.chars()
+        .take(500)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    /// Hace de agente: lee `requests` mensajes y contesta con `replies`.
+    fn agent(
+        requests: usize,
+        replies: Vec<FromGuest>,
+    ) -> (Client, thread::JoinHandle<Vec<ToGuest>>) {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let handle = thread::spawn(move || {
+            let received = (0..requests)
+                .map(|_| read_message(&mut theirs).unwrap().unwrap())
+                .collect();
+            for reply in replies {
+                write_message(&mut theirs, &reply).unwrap();
+            }
+            received
+        });
+        (Client::new(ours), handle)
+    }
+
+    #[test]
+    fn run_streams_both_outputs_and_returns_the_status() {
+        let replies = vec![
+            FromGuest::Stdout(b"a".to_vec()),
+            FromGuest::Stderr(b"b".to_vec()),
+            FromGuest::Exited(ExitStatus::Code(3)),
+        ];
+        let (client, handle) = agent(3, replies);
+        let mut seen = Vec::new();
+        let input: Box<dyn Read + Send> = Box::new(&b"in"[..]);
+        let status = client.run(Command::default(), Some(input), |output| {
+            seen.push(match output {
+                Output::Stdout(data) => (1, data.to_vec()),
+                Output::Stderr(data) => (2, data.to_vec()),
+            });
+            Ok(())
+        });
+        assert_eq!(status.unwrap(), ExitStatus::Code(3));
+        assert_eq!(seen, [(1, b"a".to_vec()), (2, b"b".to_vec())]);
+        let received = handle.join().unwrap();
+        assert_eq!(
+            received[1..],
+            [ToGuest::Input(b"in".to_vec()), ToGuest::InputEnd]
+        );
+    }
+
+    #[test]
+    fn a_machine_that_dies_is_an_error() {
+        let (client, _) = agent(2, vec![FromGuest::Stdout(b"a".to_vec())]);
+        let result = client.run(Command::default(), None, |_| Ok(()));
+        assert!(matches!(result, Err(ClientError::Closed)));
+    }
+
+    #[test]
+    fn refusals_cannot_touch_the_terminal() {
+        let (client, _) = agent(1, vec![FromGuest::Failed("no\x1b[2J".to_owned())]);
+        match client.read_file(b"/x", &mut Vec::new()) {
+            Err(ClientError::Refused(reason)) => assert_eq!(reason, "no [2J"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
