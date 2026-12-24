@@ -71,9 +71,13 @@ pub struct Contents<'a>(&'a [u8]);
 
 impl Contents<'_> {
     pub(crate) fn u32(&mut self) -> Result<u32, ProtocolError> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], ProtocolError> {
         let (value, rest) = self.0.split_first_chunk().ok_or(ProtocolError::Malformed)?;
         self.0 = rest;
-        Ok(u32::from_le_bytes(*value))
+        Ok(*value)
     }
 
     pub(crate) fn bytes(&mut self) -> Result<Vec<u8>, ProtocolError> {

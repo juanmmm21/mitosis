@@ -1,5 +1,7 @@
-//! Lo que hace falta para que un sistema corriente funcione: su raíz, `/dev`, `/proc` y red local.
+//! Lo que hace falta para que un sistema corriente funcione: su raíz, `/dev`, `/proc`, identidad y red
+//! local.
 
+use crate::identity;
 use rustix::io::Errno;
 use rustix::mount::{MountFlags, mount, mount_move};
 use rustix::net::netlink::SocketAddrNetlink;
@@ -22,7 +24,7 @@ pub struct SetupError {
     source: io::Error,
 }
 
-trait Context<T> {
+pub trait Context<T> {
     fn context(self, action: impl FnOnce() -> String) -> Result<T, SetupError>;
 }
 
@@ -70,7 +72,7 @@ pub fn prepare() -> Result<bool, SetupError> {
     if has_disk {
         ensure_hosts()?;
     }
-    rustix::system::sethostname(b"mitosis").context(|| "setting the host name".to_owned())?;
+    identity::prepare()?;
     raise_loopback().context(|| "raising the loopback interface".to_owned())?;
     Ok(has_disk)
 }

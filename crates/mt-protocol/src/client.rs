@@ -1,9 +1,10 @@
 use crate::CHUNK_SIZE;
-use crate::message::{Command, ExitStatus, FromGuest, ToGuest};
+use crate::message::{Command, ExitStatus, FromGuest, Renewal, ToGuest};
 use crate::wire::{ProtocolError, read_message, write_message};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -113,12 +114,52 @@ impl Client {
         }
     }
 
-    fn next(&mut self) -> Result<FromGuest, ClientError> {
-        match read_message(&mut self.stream)? {
-            Some(FromGuest::Failed(reason)) => Err(ClientError::Refused(printable(&reason))),
-            Some(message) => Ok(message),
-            None => Err(ClientError::Closed),
+    /// Da a un clon recién despertado su azar, su hora y su identidad, y espera a que confirme.
+    pub fn renew(mut self, renewal: Renewal, limit: Duration) -> Result<(), ClientError> {
+        write_message(&mut self.stream, &ToGuest::Renew(renewal))?;
+        let mut answer = Deadline {
+            stream: &self.stream,
+            end: Instant::now() + limit,
+        };
+        match receive(&mut answer)? {
+            FromGuest::Done => Ok(()),
+            _ => Err(ClientError::Unexpected),
         }
+    }
+
+    fn next(&mut self) -> Result<FromGuest, ClientError> {
+        receive(&mut self.stream)
+    }
+}
+
+/// Lectura con un tope para el total: el de un socket es por llamada, y un invitado que mandase los
+/// bytes de uno en uno lo alargaría sin fin.
+struct Deadline<'a> {
+    stream: &'a UnixStream,
+    end: Instant,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        match self.stream.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Err(io::ErrorKind::TimedOut.into())
+            }
+            other => other,
+        }
+    }
+}
+
+fn receive(input: &mut impl Read) -> Result<FromGuest, ClientError> {
+    match read_message(input)? {
+        Some(FromGuest::Failed(reason)) => Err(ClientError::Refused(printable(&reason))),
+        Some(message) => Ok(message),
+        None => Err(ClientError::Closed),
     }
 }
 
@@ -202,6 +243,50 @@ mod tests {
         let (client, _) = agent(2, vec![FromGuest::Stdout(b"a".to_vec())]);
         let result = client.run(Command::default(), None, |_| Ok(()));
         assert!(matches!(result, Err(ClientError::Closed)));
+    }
+
+    fn renewal() -> Renewal {
+        Renewal {
+            entropy: [7; crate::ENTROPY_SIZE],
+            time: Duration::new(1_800_000_000, 5),
+        }
+    }
+
+    #[test]
+    fn a_clone_is_ready_only_when_it_says_so() {
+        let limit = Duration::from_secs(10);
+        let (client, handle) = agent(1, vec![FromGuest::Done]);
+        client.renew(renewal(), limit).unwrap();
+        assert_eq!(handle.join().unwrap(), [ToGuest::Renew(renewal())]);
+
+        let (client, _) = agent(1, vec![FromGuest::Exited(ExitStatus::Code(0))]);
+        let result = client.renew(renewal(), limit);
+        assert!(matches!(result, Err(ClientError::Unexpected)));
+        let (client, _) = agent(1, Vec::new());
+        let result = client.renew(renewal(), limit);
+        assert!(matches!(result, Err(ClientError::Closed)));
+    }
+
+    #[test]
+    fn an_answer_in_tiny_pieces_does_not_stretch_the_limit() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        // Una salida larguísima, byte a byte, hasta que quien escucha se cansa.
+        let drip = thread::spawn(move || {
+            let mut bytes = [1, 0, 0, 1, 0].into_iter().chain(std::iter::repeat(0));
+            while theirs.write_all(&[bytes.next().unwrap()]).is_ok() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let start = Instant::now();
+        let result = Client::new(ours).renew(renewal(), Duration::from_millis(200));
+        match result {
+            Err(ClientError::Protocol(ProtocolError::Io(error))) => {
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drip.join().unwrap();
     }
 
     #[test]

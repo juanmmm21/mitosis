@@ -10,6 +10,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+mt-kvm.workspace = true
 mt-protocol.workspace = true
 rustix.workspace = true
 thiserror.workspace = true

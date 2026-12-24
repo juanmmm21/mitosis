@@ -8,7 +8,7 @@ mod message;
 mod wire;
 
 pub use client::{Client, ClientError, Output};
-pub use message::{Command, ExitStatus, FromGuest, ToGuest};
+pub use message::{Command, ENTROPY_SIZE, ExitStatus, FromGuest, Renewal, ToGuest};
 pub use wire::{MAX_MESSAGE, ProtocolError, read_message, write_message};
 
 /// Puerto del invitado donde escucha el agente.

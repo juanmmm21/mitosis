@@ -1,4 +1,8 @@
 use crate::wire::{Contents, Message, ProtocolError, put_bytes, put_list};
+use std::fmt;
+use std::time::Duration;
+
+pub const ENTROPY_SIZE: usize = 64;
 
 /// Programa que hay que ejecutar. Son bytes y no texto porque en Linux una ruta o un argumento puede
 /// no ser UTF-8.
@@ -10,6 +14,24 @@ pub struct Command {
     pub environment: Vec<Vec<u8>>,
     /// Carpeta de trabajo; vacía, la del usuario.
     pub directory: Vec<u8>,
+}
+
+/// Lo que un clon no puede sacar de su plantilla, porque sus hermanos sacarían lo mismo.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Renewal {
+    /// Azar del anfitrión, distinto para cada clon.
+    pub entropy: [u8; ENTROPY_SIZE],
+    /// Hora actual, desde 1970.
+    pub time: Duration,
+}
+
+impl fmt::Debug for Renewal {
+    /// Sin la entropía: quien la lea en un registro sabría qué claves salen de ella.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Renewal")
+            .field("time", &self.time)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +50,9 @@ pub enum ToGuest {
         path: Vec<u8>,
         mode: u32,
     },
+    /// Dejar de ser igual que los demás clones: azar, hora e identidad nuevos. Se contesta con
+    /// [`FromGuest::Done`] cuando ya está hecho.
+    Renew(Renewal),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +95,12 @@ impl Message for ToGuest {
                 out.extend_from_slice(&mode.to_le_bytes());
                 5
             }
+            Self::Renew(Renewal { entropy, time }) => {
+                out.extend_from_slice(entropy);
+                out.extend_from_slice(&time.as_secs().to_le_bytes());
+                out.extend_from_slice(&time.subsec_nanos().to_le_bytes());
+                6
+            }
         }
     }
 
@@ -89,6 +120,18 @@ impl Message for ToGuest {
                 path: contents.bytes()?,
                 mode: contents.u32()?,
             },
+            6 => Self::Renew(Renewal {
+                entropy: contents.array()?,
+                time: {
+                    let seconds = u64::from_le_bytes(contents.array()?);
+                    let nanoseconds = contents.u32()?;
+                    // `Duration::new` entra en pánico si los nanosegundos desbordan los segundos.
+                    if nanoseconds >= 1_000_000_000 {
+                        return Err(ProtocolError::Malformed);
+                    }
+                    Duration::new(seconds, nanoseconds)
+                },
+            }),
             _ => return Err(ProtocolError::UnknownType(kind)),
         })
     }
@@ -168,6 +211,15 @@ mod tests {
             Just(ToGuest::InputEnd),
             bytes().prop_map(|path| ToGuest::ReadFile { path }),
             (bytes(), any::<u32>()).prop_map(|(path, mode)| ToGuest::WriteFile { path, mode }),
+            (
+                prop::array::uniform::<_, ENTROPY_SIZE>(any::<u8>()),
+                any::<u64>(),
+                0..1_000_000_000u32
+            )
+                .prop_map(|(entropy, seconds, nanoseconds)| {
+                    let time = Duration::new(seconds, nanoseconds);
+                    ToGuest::Renew(Renewal { entropy, time })
+                }),
         ]
     }
 
@@ -190,6 +242,15 @@ mod tests {
         assert!(matches!(result, Err(ProtocolError::TooLarge(_))));
         let large = ToGuest::Input(vec![0; MAX_MESSAGE + 1]);
         assert!(write_message(&mut Vec::new(), &large).is_err());
+    }
+
+    #[test]
+    fn an_impossible_time_is_refused() {
+        let mut raw = vec![6, 76, 0, 0, 0];
+        raw.extend([0; ENTROPY_SIZE]);
+        raw.extend([0xff; 12]);
+        let result = read_message::<ToGuest>(&mut &raw[..]);
+        assert!(matches!(result, Err(ProtocolError::Malformed)));
     }
 
     proptest! {
@@ -218,7 +279,7 @@ mod tests {
 
         #[test]
         fn garbage_is_an_error_and_nothing_else(
-            kind in 0u8..8, contents in prop::collection::vec(any::<u8>(), 0..64),
+            kind in 0u8..8, contents in prop::collection::vec(any::<u8>(), 0..100),
         ) {
             let mut raw = vec![kind];
             raw.extend_from_slice(&(contents.len() as u32).to_le_bytes());

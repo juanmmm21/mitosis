@@ -4,6 +4,7 @@
 //! uno solo, recoger huérfanos le quitaría al agente el resultado de los programas que él lanza.
 
 mod files;
+mod identity;
 mod run;
 mod server;
 mod system;
