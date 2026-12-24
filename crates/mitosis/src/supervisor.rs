@@ -1,17 +1,22 @@
 use crate::MACHINE_COMMAND;
 use crate::console::printable;
 use crate::control::{Control, ControlError, Reply, Request};
+use mt_protocol::{Client, ClientError, ENTROPY_SIZE, ProtocolError, Renewal};
 use mt_vm::Template;
+use rustix::rand::{GetRandomFlags, getrandom};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Crear la máquina, sin contar lo que tarde en arrancar lo de dentro.
 const START_LIMIT: Duration = Duration::from_secs(10);
+/// Que un clon confirme su puesta a punto. Es amplio porque la plantilla puede haberse congelado
+/// mientras aún arrancaba.
+const RENEW_LIMIT: Duration = Duration::from_secs(20);
 /// Congelar un clon copia su memoria, que puede ser de gigas.
 const FREEZE_LIMIT: Duration = Duration::from_secs(60);
 /// Lo que se espera a que un proceso que ha cortado cuente por qué.
@@ -35,6 +40,14 @@ pub enum Error {
     Stopped { reason: String, console: String },
     #[error("the frozen machine cannot be used: {0}")]
     Template(#[source] mt_vm::Error),
+    #[error("the frozen machine has no agent to tell its clones apart")]
+    NoAgent,
+    #[error("getting the clone ready: {0}")]
+    Renewal(#[source] ClientError),
+    #[error("getting random bytes for a clone: {0}")]
+    Entropy(#[source] io::Error),
+    #[error("this computer's clock is set before 1970")]
+    Clock,
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -109,12 +122,20 @@ impl Supervisor {
         self.start(&request, &files)
     }
 
-    /// Pone en marcha un clon de `template`, que sigue donde ella se congeló.
+    /// Pone en marcha un clon de `template`, que sigue donde ella se congeló. Cuando vuelve, el clon ya
+    /// tiene su propio azar, la hora actual y una identidad distinta de la de los demás.
+    ///
+    /// Lo que ya estaba en marcha dentro corre unos instantes antes de eso, y un programa con su propio
+    /// generador sembrado lo sigue compartiendo: la plantilla no debe llevar claves dentro.
     pub fn clone_of(&self, template: &Template) -> Result<Running> {
         let (state, mut files) = template.export();
+        if !state.has_channel() {
+            return Err(Error::NoAgent);
+        }
         let layer = state.has_disk().then(|| self.layer()).transpose()?;
         files.extend(layer.as_ref().map(AsFd::as_fd));
-        self.start(&Request::Clone(Box::new(state)), &files)
+        self.start(&Request::Clone(Box::new(state)), &files)?
+            .renewed()
     }
 
     fn layer(&self) -> Result<File> {
@@ -162,6 +183,23 @@ impl Running {
         Ok(ours)
     }
 
+    fn renewed(self) -> Result<Self> {
+        let agent = Client::new(self.connect()?);
+        let mut entropy = [0; ENTROPY_SIZE];
+        // Hasta 256 bytes el kernel los da todos o falla.
+        getrandom(&mut entropy, GetRandomFlags::empty())
+            .map_err(|error| Error::Entropy(error.into()))?;
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Clock)?;
+        match agent.renew(Renewal { entropy, time }, RENEW_LIMIT) {
+            Ok(()) => Ok(self),
+            // Si ha cortado, el clon se está cayendo y es él quien sabe por qué.
+            Err(error) if is_cut_off(&error) => Err(self.wait_for_end(LAST_WORDS)),
+            Err(error) => Err(Error::Renewal(error)),
+        }
+    }
+
     /// Congela la máquina. Su proceso acaba antes de que la plantilla exista para nadie: así no queda
     /// quien pudiera cambiarla.
     pub fn freeze(self) -> Result<Template> {
@@ -193,6 +231,14 @@ impl Running {
 
     fn reply(&self, limit: Duration) -> Result<(Reply, Vec<OwnedFd>)> {
         self.control.receive(Some(limit))?.ok_or(Error::Vanished)
+    }
+}
+
+fn is_cut_off(error: &ClientError) -> bool {
+    match error {
+        ClientError::Closed => true,
+        ClientError::Protocol(ProtocolError::Io(error)) => error.kind() != io::ErrorKind::TimedOut,
+        _ => false,
     }
 }
 

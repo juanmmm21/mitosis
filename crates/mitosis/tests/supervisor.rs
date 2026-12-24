@@ -3,15 +3,16 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use mitosis::{Boot, Error, Running, Supervisor};
+use mitosis::{Boot, Console, Error, Running, Supervisor};
 use mt_protocol::{Client, Command, ExitStatus, Output};
+use mt_vm::{Config, Machine, Outcome};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Barrier;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ORPHAN: &str = "MITOSIS_TEST_ORPHAN";
 
@@ -103,6 +104,84 @@ fn clones_in_their_own_processes_share_the_past_but_not_the_present() {
         let clone = supervisor().clone_of(template).unwrap();
         assert_eq!(shell(&clone, READ), expected);
     }
+}
+
+/// Azar, identificador de la máquina, el del arranque y nombre, uno por línea.
+fn identity(machine: &Running) -> Vec<String> {
+    let script = "od -An -tx1 -N16 /dev/urandom
+        cat /etc/machine-id /proc/sys/kernel/random/boot_id /proc/sys/kernel/hostname";
+    let lines: Vec<String> = shell(machine, script).lines().map(Into::into).collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!((lines[1].len(), lines[2].len()), (32, 36), "{lines:?}");
+    lines
+}
+
+/// Cuánto se aparta el reloj de la máquina del de aquí, sin contar lo que tarda en contestar.
+fn clock_error(machine: &Running) -> Duration {
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let before = now();
+    let text = shell(machine, "date +%s.%N");
+    let after = now();
+    let (seconds, nanoseconds) = text.trim().split_once('.').unwrap();
+    let inside = Duration::new(seconds.parse().unwrap(), nanoseconds.parse().unwrap());
+    before
+        .saturating_sub(inside)
+        .max(inside.saturating_sub(after))
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn every_clone_wakes_up_with_its_own_randomness_time_and_identity() {
+    const ASLEEP: Duration = Duration::from_secs(2);
+    const TOLERANCE: Duration = Duration::from_millis(500);
+    let original = boot();
+    let mut seen = vec![identity(&original)];
+    assert_eq!(seen[0][3], "mitosis");
+    let template = original.freeze().unwrap();
+    // Si nadie pusiera la hora, los clones irían atrasados todo esto.
+    thread::sleep(ASLEEP);
+
+    let mut clones: Vec<Running> = (0..3)
+        .map(|_| supervisor().clone_of(&template).unwrap())
+        .collect();
+    for clone in &clones {
+        let error = clock_error(clone);
+        assert!(error < TOLERANCE, "{error:?}");
+        seen.push(identity(clone));
+    }
+    // Un clon de un clon también deja de ser quien era.
+    let second = clones.remove(0).freeze().unwrap();
+    thread::sleep(ASLEEP);
+    let clone = supervisor().clone_of(&second).unwrap();
+    let error = clock_error(&clone);
+    assert!(error < TOLERANCE, "{error:?}");
+    seen.push(identity(&clone));
+
+    for part in 0..4 {
+        let different: BTreeSet<&str> = seen.iter().map(|lines| &lines[part][..]).collect();
+        assert_eq!(different.len(), seen.len(), "{seen:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_machine_without_an_agent_cannot_be_told_apart() {
+    let config = Config {
+        memory: 2 << 20,
+        disk: None,
+        vsock: None,
+    };
+    let code = [0xeb, 0xfe]; // jmp a sí mismo
+    let mut machine = Machine::bare(config, &code, Console::default()).unwrap();
+    let kicker = machine.kicker();
+    let kick = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        kicker.kick();
+    });
+    assert_eq!(machine.run().unwrap(), Outcome::Interrupted);
+    kick.join().unwrap();
+    let refused = supervisor().clone_of(&machine.freeze().unwrap());
+    assert!(matches!(refused, Err(Error::NoAgent)), "{refused:?}");
 }
 
 #[test]
