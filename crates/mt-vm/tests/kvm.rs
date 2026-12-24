@@ -4,7 +4,7 @@
 
 use mt_vm::{Config, Error, Initramfs, Machine, Outcome, Overlay};
 use std::io::{self, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -117,9 +117,12 @@ fn a_kick_before_running_is_not_lost() {
     assert_eq!(machine.run().unwrap(), Outcome::Interrupted);
 }
 
+fn path(variable: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os(variable).expect("run scripts/kvm-test.sh"))
+}
+
 fn input(variable: &str) -> Vec<u8> {
-    let path = PathBuf::from(std::env::var_os(variable).expect("run scripts/kvm-test.sh"));
-    std::fs::read(path).unwrap()
+    std::fs::read(path(variable)).unwrap()
 }
 
 /// Arranca Linux con el agente como `init` hasta que se apague solo, y devuelve su consola.
@@ -171,4 +174,23 @@ fn linux_reads_the_partition_table_of_its_disk() {
         "{text}"
     );
     assert!(text.contains(" vda:"), "{text}");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn linux_runs_from_the_base_image_without_changing_it() {
+    let base = std::fs::File::open(path("MITOSIS_DISK")).unwrap();
+    let before = base.metadata().unwrap();
+    let layer = tempfile::tempfile().unwrap();
+    let text = boot_linux(Some(
+        Overlay::new(base, layer.try_clone().unwrap()).unwrap(),
+    ));
+    assert!(text.contains("mitosis: init ready on disk"), "{text}");
+    assert!(!text.contains("EXT4-fs error"), "{text}");
+    let after = std::fs::metadata(path("MITOSIS_DISK")).unwrap();
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    assert!(
+        layer.metadata().unwrap().blocks() > 0,
+        "nothing was written"
+    );
 }
