@@ -1,6 +1,7 @@
 //! Máquina virtual: carga del kernel, estado inicial de la CPU y bucle de la vCPU.
 
 mod boot;
+mod bus;
 mod dump;
 mod elf;
 mod error;
@@ -11,4 +12,5 @@ pub use dump::RegisterDump;
 pub use error::{Error, Result};
 pub use initramfs::Initramfs;
 pub use machine::{Config, Machine, Outcome};
+pub use mt_devices::Overlay;
 pub use mt_kvm::Kicker;

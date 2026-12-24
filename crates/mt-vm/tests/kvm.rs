@@ -2,8 +2,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use mt_vm::{Config, Error, Initramfs, Machine, Outcome};
+use mt_vm::{Config, Error, Initramfs, Machine, Outcome, Overlay};
 use std::io::{self, Write};
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -46,9 +47,16 @@ fn run(mut machine: Machine<Console>, limit: Duration) -> Result<Outcome, Error>
     outcome
 }
 
+fn bare_config() -> Config {
+    Config {
+        memory: 4 * MIB,
+        disk: None,
+    }
+}
+
 fn run_bare(code: &[u8]) -> (Result<Outcome, Error>, String) {
     let console = Console::default();
-    let machine = Machine::bare(Config { memory: 4 * MIB }, code, console.clone()).unwrap();
+    let machine = Machine::bare(bare_config(), code, console.clone()).unwrap();
     let outcome = run(machine, Duration::from_millis(500));
     (outcome, console.text())
 }
@@ -104,30 +112,28 @@ fn a_stuck_guest_can_be_interrupted() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn a_kick_before_running_is_not_lost() {
-    let mut machine = Machine::bare(
-        Config { memory: 4 * MIB },
-        &[0xeb, 0xfe],
-        Console::default(),
-    )
-    .unwrap();
+    let mut machine = Machine::bare(bare_config(), &[0xeb, 0xfe], Console::default()).unwrap();
     machine.kicker().kick();
     assert_eq!(machine.run().unwrap(), Outcome::Interrupted);
 }
 
-#[test]
-#[ignore = "needs /dev/kvm, a kernel and the agent"]
-fn linux_boots_to_our_init_and_powers_off() {
-    let input = |variable: &str| {
-        let path = PathBuf::from(std::env::var_os(variable).expect("run scripts/kvm-test.sh"));
-        std::fs::read(path).unwrap()
-    };
+fn input(variable: &str) -> Vec<u8> {
+    let path = PathBuf::from(std::env::var_os(variable).expect("run scripts/kvm-test.sh"));
+    std::fs::read(path).unwrap()
+}
+
+/// Arranca Linux con el agente como `init` hasta que se apague solo, y devuelve su consola.
+fn boot_linux(disk: Option<Overlay>) -> String {
     let initramfs = Initramfs::with_init(&input("MITOSIS_INIT"))
         .unwrap()
         .finish()
         .unwrap();
     let console = Console::default();
     let machine = Machine::linux(
-        Config { memory: 128 * MIB },
+        Config {
+            memory: 128 * MIB,
+            disk,
+        },
         &input("MITOSIS_KERNEL"),
         &initramfs,
         "console=ttyS0 reboot=k panic=-1",
@@ -137,7 +143,32 @@ fn linux_boots_to_our_init_and_powers_off() {
     let outcome = run(machine, Duration::from_secs(10));
     let text = console.text();
     assert_eq!(outcome.unwrap(), Outcome::Finished, "{text}");
+    text
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel and the agent"]
+fn linux_boots_to_our_init_and_powers_off() {
+    let text = boot_linux(None);
     assert!(text.contains("Linux version 6."), "{text}");
     assert!(text.contains("mitosis: init ready"), "{text}");
     assert!(!text.contains("Kernel panic"), "{text}");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel and the agent"]
+fn linux_reads_the_partition_table_of_its_disk() {
+    let base = tempfile::tempfile().unwrap();
+    base.set_len(4 * MIB).unwrap();
+    // Una partición de tipo Linux en el bloque 1, de 256 bloques de 4 KiB.
+    let entry = [0, 0, 0, 0, 0x83, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0];
+    base.write_all_at(&entry, 446).unwrap();
+    base.write_all_at(&[0x55, 0xaa], 510).unwrap();
+    let layer = tempfile::tempfile().unwrap();
+    let text = boot_linux(Some(Overlay::new(base, layer).unwrap()));
+    assert!(
+        text.contains("[vda] 1024 4096-byte logical blocks"),
+        "{text}"
+    );
+    assert!(text.contains(" vda:"), "{text}");
 }

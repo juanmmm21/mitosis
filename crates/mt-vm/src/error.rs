@@ -1,4 +1,5 @@
 use crate::dump::RegisterDump;
+use mt_devices::virtio::QueueError;
 use std::io;
 
 #[derive(Debug, thiserror::Error)]
@@ -15,6 +16,14 @@ pub enum Error {
     InitramfsFile(usize),
     #[error("writing the guest console failed: {0}")]
     Console(#[source] io::Error),
+    #[error("a machine cannot have more than {0} devices")]
+    TooManyDevices(usize),
+    #[error("the guest misused its {name}: {source}")]
+    Device {
+        name: &'static str,
+        #[source]
+        source: QueueError,
+    },
     #[error("the vCPU stopped: {reason}\n{registers}")]
     Crashed {
         reason: String,

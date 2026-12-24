@@ -1,10 +1,12 @@
 use crate::boot;
+use crate::bus::{Bus, Ram};
 use crate::dump::RegisterDump;
 use crate::error::{Error, Result};
-use mt_devices::Serial;
+use mt_devices::virtio::Mmio;
+use mt_devices::{Block, Overlay, Serial};
 use mt_kvm::{Exit, GuestMemory, Kicker, Kvm, Vcpu, Vm};
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const SERIAL_PORT: u16 = 0x3f8;
 const SERIAL_LAST_PORT: u16 = SERIAL_PORT + 7;
@@ -13,9 +15,11 @@ const SERIAL_IRQ: u32 = 4;
 const KEYBOARD_COMMAND_PORT: u16 = 0x64;
 const KEYBOARD_RESET: u8 = 0xfe;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct Config {
     pub memory: u64,
+    /// Aparece en el invitado como `/dev/vda`.
+    pub disk: Option<Overlay>,
 }
 
 /// Cómo acabó una ejecución que no falló.
@@ -32,6 +36,7 @@ pub struct Machine<W> {
     vcpu: Vcpu,
     vm: Vm,
     serial: Serial<W>,
+    bus: Bus,
 }
 
 impl<W: Write> Machine<W> {
@@ -43,14 +48,15 @@ impl<W: Write> Machine<W> {
         command_line: &str,
         console: W,
     ) -> Result<Self> {
-        Self::build(config, console, |vcpu, memory| {
-            boot::prepare_linux(vcpu, memory, kernel, initramfs, command_line)
+        Self::build(config, console, |vcpu, memory, bus| {
+            let command_line = format!("{command_line}{}", bus.kernel_parameters());
+            boot::prepare_linux(vcpu, memory, kernel, initramfs, &command_line)
         })
     }
 
     /// Ejecuta código suelto de 64 bits cargado en 1 MiB, sin sistema operativo.
     pub fn bare(config: Config, code: &[u8], console: W) -> Result<Self> {
-        Self::build(config, console, |vcpu, memory| {
+        Self::build(config, console, |vcpu, memory, _| {
             memory.write(boot::HIGH_MEMORY, code)?;
             boot::enter_long_mode(vcpu, memory, boot::HIGH_MEMORY, 0)
         })
@@ -59,7 +65,7 @@ impl<W: Write> Machine<W> {
     fn build(
         config: Config,
         console: W,
-        load: impl FnOnce(&mut Vcpu, &GuestMemory) -> Result<()>,
+        load: impl FnOnce(&mut Vcpu, &GuestMemory, &Bus) -> Result<()>,
     ) -> Result<Self> {
         let size = config.memory;
         if size <= boot::HIGH_MEMORY || size > boot::MAX_MEMORY {
@@ -74,11 +80,17 @@ impl<W: Write> Machine<W> {
         vm.create_interrupt_controller()?;
         let mut vcpu = vm.create_vcpu(0)?;
         vcpu.set_cpuid(&boot::single_cpu(kvm.supported_cpuid()?))?;
-        load(&mut vcpu, &memory)?;
+        let mut bus = Bus::new(Ram(Arc::clone(&memory)));
+        if let Some(disk) = config.disk {
+            let disk = Mmio::new(Block::new(disk));
+            bus.attach("disk", Arc::new(Mutex::new(disk)))?;
+        }
+        load(&mut vcpu, &memory, &bus)?;
         Ok(Self {
             vcpu,
             vm,
             serial: Serial::new(console),
+            bus,
         })
     }
 
@@ -131,9 +143,19 @@ impl<W: Write> Machine<W> {
                     data,
                     ..
                 } => data.fill(0),
+                Exit::MmioWrite { address, data } => {
+                    if let Some(line) = self.bus.write(address, data)? {
+                        self.vm.pulse_irq(line)?;
+                    }
+                }
+                Exit::MmioRead { address, data } => {
+                    if !self.bus.read(address, data) {
+                        data.fill(0xff);
+                    }
+                }
                 // Un bus sin nadie al otro lado: se ignora lo escrito y se leen unos.
-                Exit::PortWrite { .. } | Exit::MmioWrite { .. } => {}
-                Exit::PortRead { data, .. } | Exit::MmioRead { data, .. } => data.fill(0xff),
+                Exit::PortWrite { .. } => {}
+                Exit::PortRead { data, .. } => data.fill(0xff),
                 Exit::Interrupted => return Ok(Outcome::Interrupted),
                 Exit::Halted => break "it halted with nothing to wake it up".to_owned(),
                 Exit::Shutdown => break "triple fault".to_owned(),
