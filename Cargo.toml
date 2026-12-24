@@ -16,7 +16,7 @@ mt-kvm = { path = "crates/mt-kvm" }
 mt-devices = { path = "crates/mt-devices" }
 mt-vm = { path = "crates/mt-vm" }
 libc = "0.2"
-rustix = { version = "1", features = ["mount", "system"] }
+rustix = { version = "1", features = ["event", "fs", "mount", "net", "process", "system"] }
 thiserror = "2"
 clap = { version = "4.6", features = ["derive"] }
 proptest = "1.12"
