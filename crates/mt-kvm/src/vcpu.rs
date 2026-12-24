@@ -1,10 +1,10 @@
 use crate::error::{Error, Result};
-use crate::ioctl;
 use crate::sys::{
     self, CpuidEntry, CpuidHeader, CpuidTable, MsrEntry, MsrsHeader, OneMsr, Regs, RunHeader,
     RunIo, RunMmio, SpecialRegs,
 };
 use crate::vm::VmShared;
+use crate::{ioctl, ioctl_get, ioctl_set};
 use std::io;
 use std::mem::offset_of;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -177,56 +177,24 @@ impl Vcpu {
     }
 
     pub fn regs(&self) -> Result<Regs> {
-        let mut regs = Regs::default();
-        // SAFETY: puntero a una estructura viva del tamaño que escribe KVM.
-        unsafe {
-            ioctl(
-                self.raw(),
-                sys::GET_REGS,
-                (&raw mut regs) as u64,
-                "KVM_GET_REGS",
-            )
-        }?;
-        Ok(regs)
+        // SAFETY: escribe un `Regs`, que solo tiene enteros.
+        unsafe { ioctl_get(self.raw(), sys::GET_REGS, "KVM_GET_REGS") }
     }
 
     pub fn set_regs(&mut self, regs: &Regs) -> Result<()> {
-        // SAFETY: puntero a una estructura viva del tamaño que lee KVM.
-        unsafe {
-            ioctl(
-                self.raw(),
-                sys::SET_REGS,
-                ptr::from_ref(regs) as u64,
-                "KVM_SET_REGS",
-            )
-        }?;
+        // SAFETY: lee un `Regs`.
+        unsafe { ioctl_set(self.raw(), sys::SET_REGS, regs, "KVM_SET_REGS") }?;
         Ok(())
     }
 
     pub fn special_regs(&self) -> Result<SpecialRegs> {
-        let mut regs = SpecialRegs::default();
-        // SAFETY: puntero a una estructura viva del tamaño que escribe KVM.
-        unsafe {
-            ioctl(
-                self.raw(),
-                sys::GET_SREGS,
-                (&raw mut regs) as u64,
-                "KVM_GET_SREGS",
-            )
-        }?;
-        Ok(regs)
+        // SAFETY: escribe un `SpecialRegs`, que solo tiene enteros.
+        unsafe { ioctl_get(self.raw(), sys::GET_SREGS, "KVM_GET_SREGS") }
     }
 
     pub fn set_special_regs(&mut self, regs: &SpecialRegs) -> Result<()> {
-        // SAFETY: puntero a una estructura viva del tamaño que lee KVM.
-        unsafe {
-            ioctl(
-                self.raw(),
-                sys::SET_SREGS,
-                ptr::from_ref(regs) as u64,
-                "KVM_SET_SREGS",
-            )
-        }?;
+        // SAFETY: lee un `SpecialRegs`.
+        unsafe { ioctl_set(self.raw(), sys::SET_SREGS, regs, "KVM_SET_SREGS") }?;
         Ok(())
     }
 
