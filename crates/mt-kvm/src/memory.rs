@@ -1,4 +1,5 @@
 use crate::error::{Error, Result};
+use crate::process;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
 use std::ops::Range;
@@ -288,6 +289,7 @@ impl AsFd for SealedMemory {
 
 /// Mapa nuevo de los `len` bytes de `fd`, que tiene que medir eso.
 fn map(fd: &OwnedFd, len: usize, sharing: libc::c_int) -> Result<NonNull<u8>> {
+    let no_births = process::hold_births();
     // SAFETY: el kernel elige una dirección libre, así que no pisa ningún mapa.
     let address = unsafe {
         libc::mmap(
@@ -302,6 +304,16 @@ fn map(fd: &OwnedFd, len: usize, sharing: libc::c_int) -> Result<NonNull<u8>> {
     if address == libc::MAP_FAILED {
         return Err(Error::last_os("mmap of guest memory"));
     }
+    // Un proceso que naciera con el mapa lo tendría hasta ejecutar su programa, y mientras tanto el kernel
+    // se niega a sellar.
+    // SAFETY: el mapa recién creado, que nadie más conoce.
+    if unsafe { libc::madvise(address, len, libc::MADV_DONTFORK) } < 0 {
+        let error = Error::last_os("madvise of guest memory");
+        // SAFETY: el mismo mapa, del que no queda ninguna referencia.
+        unsafe { libc::munmap(address, len) };
+        return Err(error);
+    }
+    drop(no_births);
     NonNull::new(address.cast()).ok_or(Error::MemorySize(len as u64))
 }
 
