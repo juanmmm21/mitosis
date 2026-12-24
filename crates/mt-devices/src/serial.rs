@@ -1,0 +1,177 @@
+use std::io::{self, Write};
+
+const DATA: u8 = 0;
+const INTERRUPT_ENABLE: u8 = 1;
+const INTERRUPT_ID: u8 = 2;
+const LINE_CONTROL: u8 = 3;
+const MODEM_CONTROL: u8 = 4;
+const LINE_STATUS: u8 = 5;
+const MODEM_STATUS: u8 = 6;
+const SCRATCH: u8 = 7;
+
+const IER_TRANSMIT_EMPTY: u8 = 0x02;
+const IIR_NONE: u8 = 0x01;
+const IIR_TRANSMIT_EMPTY: u8 = 0x02;
+const IIR_FIFO_ENABLED: u8 = 0xc0;
+const FCR_FIFO_ENABLE: u8 = 0x01;
+const LCR_DIVISOR_ACCESS: u8 = 0x80;
+const MCR_LOOPBACK: u8 = 0x10;
+const LSR_TRANSMITTER_IDLE: u8 = 0x60;
+const MSR_CONNECTED: u8 = 0xb0;
+
+/// UART 16550A de solo salida: lo que escribe el invitado va a `output`.
+#[derive(Debug)]
+pub struct Serial<W> {
+    output: W,
+    interrupt_enable: u8,
+    fifo_enabled: bool,
+    line_control: u8,
+    modem_control: u8,
+    scratch: u8,
+    divisor: [u8; 2],
+    transmit_empty_pending: bool,
+}
+
+impl<W: Write> Serial<W> {
+    pub const PORT_COUNT: u16 = 8;
+
+    pub fn new(output: W) -> Self {
+        Self {
+            output,
+            interrupt_enable: 0,
+            fifo_enabled: false,
+            line_control: 0,
+            modem_control: 0,
+            scratch: 0,
+            divisor: [0x0c, 0],
+            transmit_empty_pending: false,
+        }
+    }
+
+    /// Escribe un registro. Devuelve `true` si hay que lanzar la interrupción.
+    pub fn write(&mut self, register: u8, value: u8) -> io::Result<bool> {
+        match register {
+            DATA | INTERRUPT_ENABLE if self.divisor_access() => {
+                self.divisor[usize::from(register)] = value;
+            }
+            DATA => {
+                // En bucle local el byte no sale por la línea: lo usa Linux para probar el chip.
+                if self.modem_control & MCR_LOOPBACK == 0 {
+                    self.output.write_all(&[value])?;
+                    self.output.flush()?;
+                }
+                return Ok(self.raise_transmit_empty());
+            }
+            INTERRUPT_ENABLE => {
+                let newly_enabled = value & !self.interrupt_enable & IER_TRANSMIT_EMPTY != 0;
+                self.interrupt_enable = value & 0x0f;
+                if newly_enabled {
+                    return Ok(self.raise_transmit_empty());
+                }
+            }
+            INTERRUPT_ID => self.fifo_enabled = value & FCR_FIFO_ENABLE != 0,
+            LINE_CONTROL => self.line_control = value,
+            MODEM_CONTROL => self.modem_control = value & 0x1f,
+            SCRATCH => self.scratch = value,
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    pub fn read(&mut self, register: u8) -> u8 {
+        match register {
+            DATA | INTERRUPT_ENABLE if self.divisor_access() => self.divisor[usize::from(register)],
+            INTERRUPT_ENABLE => self.interrupt_enable,
+            INTERRUPT_ID => {
+                let fifo = if self.fifo_enabled {
+                    IIR_FIFO_ENABLED
+                } else {
+                    0
+                };
+                // Leer este registro da por atendida la interrupción de transmisor vacío.
+                let cause = if std::mem::take(&mut self.transmit_empty_pending) {
+                    IIR_TRANSMIT_EMPTY
+                } else {
+                    IIR_NONE
+                };
+                fifo | cause
+            }
+            LINE_CONTROL => self.line_control,
+            MODEM_CONTROL => self.modem_control,
+            LINE_STATUS => LSR_TRANSMITTER_IDLE,
+            MODEM_STATUS if self.modem_control & MCR_LOOPBACK != 0 => self.looped_modem_status(),
+            MODEM_STATUS => MSR_CONNECTED,
+            SCRATCH => self.scratch,
+            _ => 0,
+        }
+    }
+
+    fn divisor_access(&self) -> bool {
+        self.line_control & LCR_DIVISOR_ACCESS != 0
+    }
+
+    fn raise_transmit_empty(&mut self) -> bool {
+        self.transmit_empty_pending = self.interrupt_enable & IER_TRANSMIT_EMPTY != 0;
+        self.transmit_empty_pending
+    }
+
+    /// En bucle local, las salidas DTR, RTS, OUT1 y OUT2 vuelven como DSR, CTS, RI y DCD.
+    fn looped_modem_status(&self) -> u8 {
+        let control = self.modem_control;
+        ((control & 0x01) << 5)
+            | ((control & 0x02) << 3)
+            | ((control & 0x04) << 4)
+            | ((control & 0x08) << 4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn data_reaches_the_output() {
+        let mut serial = Serial::new(Vec::new());
+        for byte in *b"ok" {
+            assert!(!serial.write(DATA, byte).unwrap());
+        }
+        assert_eq!(serial.output, b"ok");
+    }
+
+    #[test]
+    fn divisor_and_loopback_writes_stay_inside() {
+        let mut serial = Serial::new(Vec::new());
+        serial.write(LINE_CONTROL, LCR_DIVISOR_ACCESS).unwrap();
+        serial.write(DATA, 0x01).unwrap();
+        assert_eq!(serial.read(DATA), 0x01);
+        serial.write(LINE_CONTROL, 0x03).unwrap();
+        serial.write(MODEM_CONTROL, MCR_LOOPBACK | 0x0a).unwrap();
+        serial.write(DATA, b'x').unwrap();
+        assert!(serial.output.is_empty());
+        assert_eq!(serial.read(MODEM_STATUS), 0x90);
+    }
+
+    #[test]
+    fn transmit_interrupt_is_raised_once_per_byte_and_cleared_by_reading_it() {
+        let mut serial = Serial::new(Vec::new());
+        assert!(serial.write(INTERRUPT_ENABLE, IER_TRANSMIT_EMPTY).unwrap());
+        assert!(!serial.write(INTERRUPT_ENABLE, IER_TRANSMIT_EMPTY).unwrap());
+        assert_eq!(serial.read(INTERRUPT_ID), IIR_TRANSMIT_EMPTY);
+        assert_eq!(serial.read(INTERRUPT_ID), IIR_NONE);
+        assert!(serial.write(DATA, b'a').unwrap());
+    }
+
+    proptest! {
+        #[test]
+        fn any_guest_access_is_harmless(accesses in prop::collection::vec((any::<u8>(), any::<Option<u8>>()), 0..200)) {
+            let mut serial = Serial::new(Vec::new());
+            for (register, value) in accesses {
+                match value {
+                    Some(value) => { serial.write(register, value).unwrap(); }
+                    None => { serial.read(register); }
+                }
+            }
+        }
+    }
+}
