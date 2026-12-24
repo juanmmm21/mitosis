@@ -20,7 +20,7 @@ libc = "0.2"
 rustix = { version = "1", features = ["event", "fs", "mount", "net", "process", "system"] }
 thiserror = "2"
 vsock = "0.5.5"
-clap = { version = "4.6", features = ["derive"] }
+clap = { version = "4.6", features = ["derive", "env"] }
 proptest = "1.12"
 tempfile = "3.27"
 

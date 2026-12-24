@@ -1,13 +1,21 @@
-use clap::{Parser, Subcommand};
+mod console;
+mod names;
+mod run;
+
+use clap::{Args, Parser, Subcommand};
 use mt_vm::{Config, Initramfs, Machine, Outcome};
+use names::{NameError, Names};
+use run::{Limit, Program, execute};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 const COMMAND_LINE: &str = "console=ttyS0 reboot=k panic=-1";
+/// Fallo de mitosis y no del programa que se ejecuta dentro, como hace Docker.
+const OWN_FAILURE: u8 = 125;
+/// Lo que devuelve un programa al que le cierran la salida (128 + SIGPIPE).
+const BROKEN_PIPE: u8 = 141;
 
 #[derive(Debug, Parser)]
 #[command(version, about = "A from-scratch KVM hypervisor")]
@@ -20,106 +28,187 @@ struct Cli {
 enum Command {
     /// Boot a Linux kernel with a single program as its init
     Boot {
-        /// Uncompressed x86_64 kernel (vmlinux)
-        #[arg(long)]
-        kernel: PathBuf,
-        /// Static executable to run as init
-        #[arg(long)]
-        init: PathBuf,
-        /// Guest memory in MiB
-        #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u64).range(32..=3072))]
-        memory: u64,
-        /// Stop the machine after this many seconds
-        #[arg(long)]
-        timeout: Option<u64>,
-        /// Show the kernel's boot messages
-        #[arg(long)]
-        verbose: bool,
+        #[command(flatten)]
+        machine: MachineArgs,
     },
+    /// Boot a machine from a disk image and run a program inside
+    ///
+    /// The image is never modified: whatever the machine writes is gone when it stops.
+    Run {
+        #[command(flatten)]
+        machine: MachineArgs,
+        /// Root disk: an ext4 image
+        #[arg(long, env = "MITOSIS_DISK")]
+        disk: PathBuf,
+        /// Directory for the temporary file with the machine's writes
+        #[arg(long, default_value = "/var/tmp")]
+        scratch: PathBuf,
+        /// Let `mitosis exec` reach the machine under this name; without a program, it stays up
+        #[arg(long, required_unless_present = "program")]
+        name: Option<String>,
+        #[command(flatten)]
+        program: ProgramArgs,
+    },
+    /// Run a program inside a machine started with `mitosis run --name`
+    Exec {
+        name: String,
+        #[command(flatten)]
+        program: ProgramArgs,
+    },
+}
+
+#[derive(Debug, Args)]
+struct MachineArgs {
+    /// Uncompressed x86_64 kernel (vmlinux)
+    #[arg(long, env = "MITOSIS_KERNEL")]
+    kernel: PathBuf,
+    /// Static executable to run as init (mt-agent)
+    #[arg(long, env = "MITOSIS_INIT")]
+    init: PathBuf,
+    /// Guest memory in MiB
+    #[arg(long, default_value_t = 512, value_parser = clap::value_parser!(u64).range(32..=3072))]
+    memory: u64,
+    /// Stop the machine after this many seconds
+    #[arg(long)]
+    timeout: Option<u64>,
+    /// Show the guest's console, including the kernel's boot messages
+    #[arg(long)]
+    verbose: bool,
+}
+
+#[derive(Debug, Args)]
+struct ProgramArgs {
+    /// Pass standard input to the program
+    #[arg(long, short)]
+    interactive: bool,
+    /// Set an environment variable
+    #[arg(long, short, value_name = "NAME=VALUE")]
+    env: Vec<std::ffi::OsString>,
+    /// Working directory inside the machine
+    #[arg(long, short = 'C', value_name = "PATH")]
+    directory: Option<PathBuf>,
+    /// Program and its arguments
+    #[arg(last = true)]
+    program: Vec<std::ffi::OsString>,
+}
+
+impl ProgramArgs {
+    fn program(self) -> Option<Program> {
+        (!self.program.is_empty()).then_some(Program {
+            arguments: self.program,
+            environment: self.env,
+            directory: self.directory.unwrap_or_default(),
+            interactive: self.interactive,
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
-    #[error("reading {path}: {source}")]
-    Read { path: PathBuf, source: io::Error },
+    #[error("{path}: {source}")]
+    File { path: PathBuf, source: io::Error },
+    #[error(transparent)]
+    Name(#[from] NameError),
     #[error(transparent)]
     Machine(#[from] mt_vm::Error),
-    #[error("the guest did not finish in {0} s")]
+    #[error(transparent)]
+    Client(#[from] mt_protocol::ClientError),
+    #[error("setting up the machine: {0}")]
+    Setup(#[source] io::Error),
+    #[error("the machine did not finish in {0} s")]
     TimedOut(u64),
-    #[error("the guest was interrupted")]
+    #[error("the machine was interrupted")]
     Interrupted,
+    #[error("the machine stopped on its own\n{0}")]
+    Stopped(String),
+    #[error("no program to run")]
+    NoProgram,
 }
 
 fn main() -> ExitCode {
-    let Command::Boot {
-        kernel,
-        init,
-        memory,
-        timeout,
-        verbose,
-    } = Cli::parse().command;
-    match boot(&kernel, &init, memory << 20, timeout, verbose) {
-        Ok(elapsed) => {
-            eprintln!("guest finished after {:.1} ms", elapsed.as_secs_f64() * 1e3);
-            ExitCode::SUCCESS
+    let result = match Cli::parse().command {
+        Command::Boot { machine } => boot(&machine),
+        Command::Run {
+            machine,
+            disk,
+            scratch,
+            name,
+            program,
+        } => run::run(
+            &machine,
+            &disk,
+            &scratch,
+            name.as_deref(),
+            program.program(),
+        ),
+        Command::Exec { name, program } => exec(&name, program),
+    };
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(Error::Client(mt_protocol::ClientError::Local(error)))
+            if error.kind() == io::ErrorKind::BrokenPipe =>
+        {
+            ExitCode::from(BROKEN_PIPE)
         }
         Err(error) => {
             eprintln!("mitosis: {error}");
-            ExitCode::FAILURE
+            ExitCode::from(OWN_FAILURE)
         }
     }
 }
 
-/// Tiempo desde que se empieza a crear la máquina hasta que el invitado se apaga.
-fn boot(
-    kernel: &Path,
-    init: &Path,
-    memory: u64,
-    timeout: Option<u64>,
-    verbose: bool,
-) -> Result<Duration, Error> {
-    let kernel = read(kernel)?;
-    let initramfs = Initramfs::with_init(&read(init)?)?.finish()?;
-    let command_line = if verbose {
-        COMMAND_LINE.to_owned()
-    } else {
-        format!("{COMMAND_LINE} quiet")
-    };
-
+/// Arranca sin disco ni canal y cuenta lo que tarda en apagarse desde que se empieza a crear.
+fn boot(args: &MachineArgs) -> Result<u8, Error> {
+    let (kernel, initramfs) = args.load()?;
     let start = Instant::now();
     let mut machine = Machine::linux(
-        Config {
-            memory,
-            disk: None,
-            vsock: None,
-        },
+        args.config(),
         &kernel,
         &initramfs,
-        &command_line,
+        &args.command_line(),
         io::stdout(),
     )?;
-    let (finished, wait) = mpsc::channel::<()>();
-    if let Some(seconds) = timeout {
-        let kicker = machine.kicker();
-        thread::spawn(move || {
-            if wait.recv_timeout(Duration::from_secs(seconds))
-                == Err(mpsc::RecvTimeoutError::Timeout)
-            {
-                kicker.kick();
-            }
-        });
-    }
+    let limit = Limit::start(args.timeout, machine.kicker());
     let outcome = machine.run()?;
-    drop(finished);
-    match (outcome, timeout) {
-        (Outcome::Finished, _) => Ok(start.elapsed()),
-        (Outcome::Interrupted, Some(seconds)) => Err(Error::TimedOut(seconds)),
-        (Outcome::Interrupted, None) => Err(Error::Interrupted),
+    let elapsed: Duration = start.elapsed();
+    match outcome {
+        Outcome::Finished => {
+            eprintln!("guest finished after {:.1} ms", elapsed.as_secs_f64() * 1e3);
+            Ok(0)
+        }
+        Outcome::Interrupted => Err(limit.explain()),
+    }
+}
+
+fn exec(name: &str, program: ProgramArgs) -> Result<u8, Error> {
+    let program = program.program().ok_or(Error::NoProgram)?;
+    execute(Names::of_user()?.connect(name)?, program)
+}
+
+impl MachineArgs {
+    fn load(&self) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        let kernel = read(&self.kernel)?;
+        let initramfs = Initramfs::with_init(&read(&self.init)?)?.finish()?;
+        Ok((kernel, initramfs))
+    }
+
+    fn config(&self) -> Config {
+        Config {
+            memory: self.memory << 20,
+            disk: None,
+            vsock: None,
+        }
+    }
+
+    fn command_line(&self) -> String {
+        // La consola serie es lenta: cada byte para la máquina.
+        let quiet = if self.verbose { "" } else { " quiet" };
+        format!("{COMMAND_LINE}{quiet}")
     }
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, Error> {
-    std::fs::read(path).map_err(|source| Error::Read {
+    std::fs::read(path).map_err(|source| Error::File {
         path: path.to_owned(),
         source,
     })
