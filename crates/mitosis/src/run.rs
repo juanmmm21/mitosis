@@ -2,7 +2,7 @@ use crate::names::Names;
 use crate::{Error, MachineArgs};
 use mitosis::ControlError::TimedOut;
 use mitosis::Error::Control;
-use mitosis::{Boot, Running, Supervisor};
+use mitosis::{Boot, Limits, Running, Supervisor};
 use mt_protocol::ClientError::{Closed, Protocol};
 use mt_protocol::{Client, ExitStatus, Output};
 use std::ffi::OsString;
@@ -17,6 +17,11 @@ use std::time::Duration;
 
 /// Lo que se le deja a una máquina que ha cortado la conexión para que acabe por su cuenta.
 const LAST_WORDS: Duration = Duration::from_secs(2);
+
+/// Lo que se deja a una máquina por encima de su RAM, para su proceso y lo que el kernel gaste en ella.
+const OVERHEAD: u64 = 64 << 20;
+/// La vCPU y el hilo que atiende el canal.
+const CPUS: u32 = 2;
 
 /// Lo que se quiere ejecutar dentro.
 #[derive(Debug)]
@@ -33,6 +38,7 @@ pub fn run(
     args: &MachineArgs,
     disk: &Path,
     scratch: &Path,
+    limited: bool,
     name: Option<&str>,
     program: Option<Program>,
 ) -> Result<u8, Error> {
@@ -40,7 +46,12 @@ pub fn run(
         Some(name) => Some(Names::of_user()?.reserve(name)?).unzip(),
         None => (None, None),
     };
-    let machine = Supervisor::new(scratch.to_owned()).boot(Boot {
+    let limits = limited.then(|| Limits {
+        memory: args.memory_size() + OVERHEAD,
+        room: 0,
+        cpus: CPUS,
+    });
+    let machine = Supervisor::new(scratch.to_owned(), limits)?.boot(Boot {
         kernel: &args.kernel,
         init: &args.init,
         disk,

@@ -1,5 +1,5 @@
 //! Lo que cuestan una máquina y sus clones, en tiempo y en memoria. Se lanza con `scripts/bench.sh`, que
-//! prepara lo que necesita y le da un cgroup propio.
+//! prepara lo que necesita.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -12,7 +12,6 @@ use mitosis::Running;
 use mt_vm::Template;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -92,7 +91,7 @@ impl Samples {
     }
 }
 
-/// Memoria que el kernel cobra al cgroup de este proceso y de sus máquinas, en bytes. La caché de disco
+/// Memoria que el kernel cobra al cgroup de las máquinas, en bytes. La caché de disco
 /// no entra: se puede tirar.
 #[derive(Clone, Copy)]
 struct Usage {
@@ -106,10 +105,8 @@ struct Usage {
 
 impl Usage {
     fn now() -> Self {
-        let group = fs::read_to_string("/proc/self/cgroup").unwrap();
-        let group = group.trim().strip_prefix("0::/").expect("cgroup v2");
-        let path = PathBuf::from("/sys/fs/cgroup").join(group);
-        let stat = fs::read_to_string(path.join("memory.stat")).expect("run scripts/bench.sh");
+        let group = supervisor().group().unwrap();
+        let stat = fs::read_to_string(group.join("memory.stat")).unwrap();
         let field = |name: &str| {
             let value = stat
                 .lines()

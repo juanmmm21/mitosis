@@ -1,8 +1,9 @@
 use crate::MACHINE_COMMAND;
 use crate::console::printable;
 use crate::control::{Control, ControlError, Reply, Request};
+use crate::family::{Family, LimitError, Limits, Need, Place, Refusal, Seat};
 use mt_protocol::{Client, ClientError, ENTROPY_SIZE, ProtocolError, Renewal};
-use mt_vm::{BlankLayer, Template};
+use mt_vm::{BlankLayer, Child, Template, spawn};
 use rustix::process::Signal;
 use rustix::rand::{GetRandomFlags, getrandom};
 use std::fs::File;
@@ -11,8 +12,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Crear la máquina, sin contar lo que tarde en arrancar lo de dentro.
@@ -37,6 +37,12 @@ pub enum Error {
     Vanished,
     #[error("the process of a machine was killed for trying something its cage forbids")]
     Forbidden,
+    #[error("the machine used up its {} MiB of memory and the kernel killed it", .0 >> 20)]
+    OutOfMemory(u64),
+    #[error("it does not fit: {} MiB over {place}", .missing.div_ceil(1 << 20))]
+    NoRoom { missing: u64, place: Place },
+    #[error("limiting memory and CPU: {0}")]
+    Limits(#[from] LimitError),
     #[error("the process of a machine answered out of turn")]
     Unexpected,
     #[error("the process of a machine could not do it: {0}")]
@@ -57,6 +63,15 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Full { missing, place } => Self::NoRoom { missing, place },
+            Refusal::Limit(error) => Self::Limits(error),
+        }
+    }
+}
+
 /// Lo que hace falta para arrancar un Linux desde cero.
 #[derive(Clone, Copy, Debug)]
 pub struct Boot<'a> {
@@ -74,10 +89,14 @@ pub struct Boot<'a> {
 /// Pone cada máquina en su propio proceso y le pasa abierto todo lo que necesita.
 ///
 /// Las plantillas son suyas: una [`Template`] vive mientras alguien la tenga en este proceso.
+///
+/// Con [`Limits`], él y sus copias forman una familia, y lo que gasten todas sus máquinas tiene un tope.
+/// Un clon de la plantilla de otra familia cuenta en la suya solo por lo que escriba.
 #[derive(Clone, Debug)]
 pub struct Supervisor {
     program: PathBuf,
     scratch: PathBuf,
+    family: Option<Arc<Family>>,
 }
 
 /// Una máquina en marcha en otro proceso. Al soltarla se para y se pierde lo que tuviera.
@@ -85,6 +104,8 @@ pub struct Supervisor {
 pub struct Running {
     control: Control,
     process: Process,
+    /// Detrás de `process`: el sitio no queda libre hasta que él ha acabado.
+    seat: Option<Seat>,
 }
 
 #[derive(Debug)]
@@ -100,15 +121,13 @@ impl Process {
         Self { child, id }
     }
 
-    /// Se asegura de que acaba. Devuelve si fue por saltarse la jaula: quien murió así ya no cambia de
-    /// causa por que lo maten después.
-    fn end(&self) -> bool {
+    /// Se asegura de que acaba y devuelve la señal que lo mató, si fue una. A quien ya se estaba muriendo
+    /// no le cambia la causa que lo maten después.
+    fn end(&self) -> Option<Signal> {
         let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
         // Si ya ha acabado, no hay nada que matar.
         let _ = child.kill();
-        child
-            .wait()
-            .is_ok_and(|status| status.signal() == Some(Signal::SYS.as_raw()))
+        Signal::from_named_raw(child.wait().ok()?.signal()?)
     }
 }
 
@@ -119,17 +138,32 @@ impl Drop for Process {
 }
 
 impl Supervisor {
-    /// `scratch` es la carpeta donde van las capas de disco, en ficheros sin nombre.
-    #[must_use]
-    pub fn new(scratch: PathBuf) -> Self {
+    /// `scratch` es la carpeta donde van las capas de disco, en ficheros sin nombre. Los topes necesitan
+    /// systemd de usuario: donde no lo haya, falla en vez de seguir sin ellos.
+    pub fn new(scratch: PathBuf, limits: Option<Limits>) -> Result<Self> {
         // El fichero que se está ejecutando, aunque lo hayan sustituido por otra versión.
-        Self::with_program(PathBuf::from("/proc/self/exe"), scratch)
+        Self::with_program(PathBuf::from("/proc/self/exe"), scratch, limits)
     }
 
-    /// Con otro ejecutable de mitosis, para quien use esto desde su propio programa.
+    /// Con otro ejecutable de mitosis, para quien use esto desde su propio programa. Es una ruta: no se
+    /// busca en el PATH.
+    pub fn with_program(
+        program: PathBuf,
+        scratch: PathBuf,
+        limits: Option<Limits>,
+    ) -> Result<Self> {
+        let family = limits.map(Family::new).transpose()?.map(Arc::new);
+        Ok(Self {
+            program,
+            scratch,
+            family,
+        })
+    }
+
+    /// El cgroup de sus máquinas, si tienen topes.
     #[must_use]
-    pub fn with_program(program: PathBuf, scratch: PathBuf) -> Self {
-        Self { program, scratch }
+    pub fn group(&self) -> Option<&Path> {
+        self.family.as_deref().map(Family::path)
     }
 
     pub fn boot(&self, boot: Boot<'_>) -> Result<Running> {
@@ -153,7 +187,8 @@ impl Supervisor {
             layer.writable.as_fd(),
             layer.read_only.as_fd(),
         ];
-        self.start(&request, &files)
+        let memory = boot.memory;
+        self.start(&request, &files, Need::Original { memory })
     }
 
     /// Pone en marcha un clon de `template`, que sigue donde ella se congeló. Cuando vuelve, el clon ya
@@ -166,11 +201,14 @@ impl Supervisor {
         if !state.has_channel() {
             return Err(Error::NoAgent);
         }
+        // El primer fichero es siempre la memoria.
+        let memory = *files.first().ok_or(Error::Unexpected)?;
+        let need = Need::clone_of(memory).map_err(Error::Process)?;
         let layer = state.has_disk().then(|| self.layer()).transpose()?;
         if let Some(layer) = &layer {
             files.extend([layer.writable.as_fd(), layer.read_only.as_fd()]);
         }
-        self.start(&Request::Clone(Box::new(state)), &files)?
+        self.start(&Request::Clone(Box::new(state)), &files, need)?
             .renewed()
     }
 
@@ -183,21 +221,37 @@ impl Supervisor {
             })
     }
 
-    fn start(&self, request: &Request, files: &[BorrowedFd<'_>]) -> Result<Running> {
+    fn start(&self, request: &Request, files: &[BorrowedFd<'_>], need: Need) -> Result<Running> {
         let (ours, theirs) = UnixStream::pair().map_err(Error::Process)?;
         let control = Control::new(ours).map_err(Error::Process)?;
+        let family = self.family.as_ref();
+        let seat = family.map(|family| family.admit(need)).transpose()?;
         // Sin nuestro entorno, donde puede haber claves: ese proceso trata con el invitado.
-        let process = Command::new(&self.program)
-            .arg(MACHINE_COMMAND)
-            .env_clear()
-            .current_dir("/")
-            .stdin(Stdio::from(OwnedFd::from(theirs)))
-            .stdout(Stdio::null())
-            .spawn()
-            .map_err(Error::Process)?;
+        let start = |group: Option<BorrowedFd<'_>>| {
+            let child = spawn(&self.program, MACHINE_COMMAND, theirs.as_fd(), group);
+            child.map(Process::new)
+        };
+        let process = match &seat {
+            None => start(None),
+            Some(seat) => match start(Some(seat.directory()?.as_fd())) {
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    let process = start(None).map_err(Error::Process)?;
+                    seat.adopt(process.id)?;
+                    Ok(process)
+                }
+                result => result,
+            },
+        }
+        .map_err(Error::Process)?;
+        // Con otra copia abierta aquí, no se notaría cuando ese proceso cuelgue.
+        drop(theirs);
+        if let Some(seat) = &seat {
+            seat.belongs_to(process.id);
+        }
         let running = Running {
             control,
-            process: Process::new(process),
+            process,
+            seat,
         };
         running.send(request, files)?;
         match running.reply(Some(START_LIMIT))? {
@@ -247,7 +301,13 @@ impl Running {
 
     /// Congela la máquina. Su proceso acaba antes de que la plantilla exista para nadie: así no queda
     /// quien pudiera cambiarla.
+    ///
+    /// Si es un clon, hace falta sitio en la familia para una copia de su memoria. Si no lo hay, falla con
+    /// [`Error::NoRoom`] y el clon se pierde.
     pub fn freeze(self) -> Result<Template> {
+        if let Some(seat) = &self.seat {
+            seat.reserve_copy()?;
+        }
         self.send(&Request::Freeze, &[])?;
         let (state, files) = match self.reply(Some(FREEZE_LIMIT))? {
             (Reply::Frozen(state), files) => (state, files),
@@ -275,13 +335,20 @@ impl Running {
     }
 
     fn reply(&self, limit: Option<Duration>) -> Result<(Reply, Vec<OwnedFd>)> {
-        match self.control.receive(limit) {
-            Ok(Some(reply)) => Ok(reply),
-            // Ha cortado, así que ya no sirve de nada: se puede acabar con él para saber por qué.
-            Ok(None) | Err(ControlError::Io(_)) if self.process.end() => Err(Error::Forbidden),
-            Ok(None) => Err(Error::Vanished),
-            Err(error) => Err(error.into()),
-        }
+        let cut = match self.control.receive(limit) {
+            Ok(Some(reply)) => return Ok(reply),
+            Ok(None) => Error::Vanished,
+            Err(error @ ControlError::Io(_)) => error.into(),
+            Err(error) => return Err(error.into()),
+        };
+        // Ha cortado, así que ya no sirve de nada: se puede acabar con él para saber por qué.
+        Err(match (self.process.end(), &self.seat) {
+            (Some(Signal::SYS), _) => Error::Forbidden,
+            (Some(Signal::KILL), Some(seat)) if seat.ran_out_of_memory() => {
+                Error::OutOfMemory(seat.memory_limit())
+            }
+            _ => cut,
+        })
     }
 }
 

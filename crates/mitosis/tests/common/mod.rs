@@ -1,13 +1,29 @@
 //! Lo que comparten las pruebas que ponen máquinas de verdad en su proceso.
 
-use mitosis::{Boot, Running, Supervisor};
+// Cada fichero de pruebas compila esto por su cuenta, y no todos lo usan entero.
+#![allow(dead_code)]
+
+use mitosis::{Boot, Limits, Running, Supervisor};
 use mt_protocol::{Client, Command, ExitStatus, Output};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
 
-pub fn supervisor() -> Supervisor {
+/// Una sola familia para todo el proceso, con un tope que protege al resto del equipo.
+pub fn supervisor() -> &'static Supervisor {
+    static SHARED: LazyLock<Supervisor> = LazyLock::new(|| {
+        limited(Limits {
+            memory: 4 << 30,
+            room: 128 << 20,
+            cpus: 64,
+        })
+    });
+    &SHARED
+}
+
+pub fn limited(limits: Limits) -> Supervisor {
     let program = PathBuf::from(env!("CARGO_BIN_EXE_mitosis"));
-    Supervisor::with_program(program, std::env::temp_dir())
+    Supervisor::with_program(program, std::env::temp_dir(), Some(limits)).unwrap()
 }
 
 pub fn path(variable: &str) -> PathBuf {
@@ -15,7 +31,11 @@ pub fn path(variable: &str) -> PathBuf {
 }
 
 pub fn boot() -> Running {
-    let running = supervisor().boot(Boot {
+    boot_with(supervisor())
+}
+
+pub fn boot_with(supervisor: &Supervisor) -> Running {
+    let running = supervisor.boot(Boot {
         kernel: &path("MITOSIS_KERNEL"),
         init: &path("MITOSIS_INIT"),
         disk: &path("MITOSIS_DISK"),

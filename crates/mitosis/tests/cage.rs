@@ -16,7 +16,7 @@ fn a_process_killed_by_its_cage_is_told_apart() {
         let program = folder.path().join("machine.sh");
         fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
         fs::set_permissions(&program, Permissions::from_mode(0o700)).unwrap();
-        let supervisor = Supervisor::with_program(program, folder.path().to_owned());
+        let supervisor = Supervisor::with_program(program, folder.path().to_owned(), None).unwrap();
         let boot = Boot {
             kernel: &file,
             init: &file,

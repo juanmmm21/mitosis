@@ -3,6 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::Write;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -32,6 +34,11 @@ struct Named {
 impl Named {
     fn start(name: &str) -> Self {
         let runtime = tempfile::tempdir().unwrap();
+        // Los nombres van aparte, pero el systemd que pone los topes es el de siempre.
+        let real = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+        for entry in ["systemd", "bus"] {
+            symlink(real.join(entry), runtime.path().join(entry)).unwrap();
+        }
         let process = mitosis(&["run", LIMIT, "--name", name])
             .env("XDG_RUNTIME_DIR", runtime.path())
             .spawn()
@@ -193,4 +200,38 @@ fn leaving_kills_the_program_inside() {
     client.kill().unwrap();
     client.wait().unwrap();
     wait_for("0");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn without_systemd_it_only_runs_if_told_to_go_without_limits() {
+    let nowhere = tempfile::tempdir().unwrap();
+    let run = |extra: &[&str]| {
+        let arguments = [&["run", LIMIT], extra, &["--", "echo", "inside"]].concat();
+        mitosis(&arguments)
+            .env("XDG_RUNTIME_DIR", nowhere.path())
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .output()
+            .unwrap()
+    };
+    let refused = run(&[]);
+    assert_eq!(refused.status.code(), Some(125));
+    let stderr = text(&refused.stderr);
+    assert!(stderr.contains("limiting memory and CPU"), "{stderr}");
+    let accepted = run(&["--no-limits"]);
+    assert_eq!(text(&accepted.stdout), "inside\n");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, systemd, a kernel, the agent and a base image"]
+fn a_machine_can_use_all_the_memory_it_was_given() {
+    let script = "mount -o remount,size=100% /dev/shm
+        head -c 420M /dev/urandom > /dev/shm/x && wc -c < /dev/shm/x";
+    let output = run_script(script);
+    assert_eq!(
+        text(&output.stdout),
+        "440401920\n",
+        "{}",
+        text(&output.stderr)
+    );
 }

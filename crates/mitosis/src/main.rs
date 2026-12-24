@@ -49,6 +49,9 @@ enum Command {
         /// Let `mitosis exec` reach the machine under this name; without a program, it stays up
         #[arg(long, required_unless_present = "program")]
         name: Option<String>,
+        /// Run without memory and CPU limits, for systems without a systemd user session
+        #[arg(long)]
+        no_limits: bool,
         #[command(flatten)]
         program: ProgramArgs,
     },
@@ -139,11 +142,13 @@ fn main() -> ExitCode {
             disk,
             scratch,
             name,
+            no_limits,
             program,
         } => run::run(
             &machine,
             &disk,
             &scratch,
+            !no_limits,
             name.as_deref(),
             program.program(),
         ),
