@@ -7,6 +7,7 @@ mod elf;
 mod error;
 mod initramfs;
 mod machine;
+mod mp_table;
 
 pub use dump::RegisterDump;
 pub use error::{Error, Result};

@@ -235,6 +235,9 @@ fn linux_boots_to_our_init_and_powers_off() {
     assert!(text.contains("Linux version 6."), "{text}");
     assert!(text.contains("mitosis: init ready"), "{text}");
     assert!(!text.contains("Kernel panic"), "{text}");
+    // Por el PIC, KVM pierde interrupciones cuando al anfitrión le falta CPU.
+    assert!(text.contains("found SMP MP-table"), "{text}");
+    assert!(!text.contains("virtual wire mode"), "{text}");
 }
 
 #[test]

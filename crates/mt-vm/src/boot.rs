@@ -2,6 +2,7 @@
 
 use crate::elf::{self, LoadedKernel};
 use crate::error::{Error, Result};
+use crate::mp_table;
 use mt_kvm::sys::{CpuidEntry, Regs, Segment};
 use mt_kvm::{GuestMemory, PAGE_SIZE, Vcpu};
 
@@ -13,8 +14,8 @@ const PDPT: u64 = 0xa000;
 const PAGE_DIRECTORIES: u64 = 0xb000;
 const COMMAND_LINE: u64 = 0x2_0000;
 const COMMAND_LINE_MAX: usize = 2048;
-/// Fin de la RAM baja; por encima, hasta 1 MiB, un PC tiene la BIOS y la pantalla.
-const LOW_MEMORY_END: u64 = 0x9_fc00;
+/// Fin de la RAM baja que Linux puede usar; por encima, hasta 1 MiB, un PC tiene la BIOS y la pantalla.
+const LOW_MEMORY_END: u64 = mp_table::ADDRESS;
 pub(crate) const HIGH_MEMORY: u64 = 0x10_0000;
 
 /// Tope de RAM: desde aquí hasta 4 GiB van los dispositivos y los controladores de interrupciones.
@@ -53,6 +54,7 @@ pub(crate) fn prepare_linux(
     memory.write(COMMAND_LINE, command_line.as_bytes())?;
     memory.write(COMMAND_LINE + command_line.len() as u64, &[0])?;
 
+    memory.write(mp_table::ADDRESS, &mp_table::build())?;
     let page = zero_page(memory.size(), initramfs_address, initramfs.len() as u32);
     memory.write(ZERO_PAGE, &page)?;
     enter_long_mode(vcpu, memory, loaded.entry, ZERO_PAGE)

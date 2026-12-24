@@ -5,6 +5,9 @@ use std::mem::size_of;
 
 pub const API_VERSION: i32 = 12;
 pub const MAX_CPUID_ENTRIES: usize = 256;
+/// Donde KVM pone los controladores de interrupciones, como en cualquier PC.
+pub const LAPIC_ADDRESS: u32 = 0xfee0_0000;
+pub const IOAPIC_ADDRESS: u32 = 0xfec0_0000;
 /// Tope de KVM para una sola llamada.
 pub(crate) const MAX_MSR_ENTRIES: usize = 256;
 pub(crate) const MAX_MSR_INDICES: usize = 1024;
