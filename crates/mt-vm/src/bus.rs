@@ -1,8 +1,8 @@
 //! Página de registros de cada dispositivo virtio y su línea de interrupción.
 
 use crate::error::{Error, Result};
-use mt_devices::virtio::{Mmio, QueueError, VirtioDevice};
-use mt_devices::{BadAddress, GuestRam};
+use mt_devices::virtio::{Mmio, MmioState, QueueError};
+use mt_devices::{BadAddress, Block, GuestRam, Overlay, Vsock, VsockState};
 use mt_kvm::GuestMemory;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -48,45 +48,44 @@ impl GuestRam for Ram {
     }
 }
 
-trait Registers: Send {
-    fn read(&self, offset: u64, data: &mut [u8]);
-    fn write(
-        &mut self,
-        offset: u64,
-        data: &[u8],
-        ram: &dyn GuestRam,
-    ) -> std::result::Result<bool, QueueError>;
+/// El disco solo lo toca el hilo de la vCPU; el canal tiene además el suyo.
+pub(crate) enum Device {
+    Disk(Mmio<Block>),
+    Channel(Arc<Mutex<Mmio<Vsock>>>),
 }
 
-impl<D: VirtioDevice + Send> Registers for Mmio<D> {
-    fn read(&self, offset: u64, data: &mut [u8]) {
-        Mmio::read(self, offset, data);
+impl Device {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Disk(_) => "disk",
+            Self::Channel(_) => "vsock",
+        }
     }
 
-    fn write(
-        &mut self,
-        offset: u64,
-        data: &[u8],
-        ram: &dyn GuestRam,
-    ) -> std::result::Result<bool, QueueError> {
-        Mmio::write(self, offset, data, ram)
+    fn drain(&mut self, ram: &Ram) -> std::result::Result<bool, QueueError> {
+        match self {
+            Self::Disk(disk) => disk.drain(ram),
+            Self::Channel(channel) => lock(channel).drain(ram),
+        }
     }
 }
 
-struct Slot {
-    name: &'static str,
-    registers: Arc<Mutex<dyn Registers>>,
+/// Un dispositivo congelado. El disco se lleva sus ficheros; del canal hay que poner otro.
+#[derive(Debug)]
+pub(crate) enum FrozenDevice {
+    Disk(MmioState, Overlay),
+    Channel(MmioState, VsockState),
 }
 
 pub(crate) struct Bus {
     ram: Ram,
-    slots: Vec<Slot>,
+    devices: Vec<Device>,
 }
 
 impl std::fmt::Debug for Bus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list()
-            .entries(self.slots.iter().map(|slot| slot.name))
+            .entries(self.devices.iter().map(Device::name))
             .finish()
     }
 }
@@ -95,7 +94,7 @@ impl Bus {
     pub fn new(ram: Ram) -> Self {
         Self {
             ram,
-            slots: Vec::new(),
+            devices: Vec::new(),
         }
     }
 
@@ -103,27 +102,47 @@ impl Bus {
         &self.ram
     }
 
-    /// Conecta un dispositivo y devuelve su línea de interrupción.
-    pub fn attach<D: VirtioDevice + Send + 'static>(
-        &mut self,
-        name: &'static str,
-        device: Arc<Mutex<Mmio<D>>>,
-    ) -> Result<u32> {
+    /// Conecta un dispositivo y devuelve su línea de interrupción. El orden decide dónde queda.
+    pub fn attach(&mut self, device: Device) -> Result<u32> {
         let line = *LINES
-            .get(self.slots.len())
+            .get(self.devices.len())
             .ok_or(Error::TooManyDevices(LINES.len()))?;
-        self.slots.push(Slot {
-            name,
-            registers: device,
-        });
+        self.devices.push(device);
         Ok(line)
+    }
+
+    /// Acaba lo que haya en las colas y devuelve las líneas que hay que activar.
+    pub fn drain(&mut self) -> Result<Vec<u32>> {
+        let mut lines = Vec::new();
+        for (device, line) in self.devices.iter_mut().zip(LINES) {
+            let interrupt = device.drain(&self.ram).map_err(|source| Error::Device {
+                name: device.name(),
+                source,
+            })?;
+            if interrupt {
+                lines.push(line);
+            }
+        }
+        Ok(lines)
+    }
+
+    /// Los dispositivos en su orden, y la memoria.
+    pub fn freeze(self) -> (Vec<FrozenDevice>, Ram) {
+        let devices = self.devices.into_iter().map(|device| match device {
+            Device::Disk(disk) => FrozenDevice::Disk(disk.save(), disk.into_device().into_disk()),
+            Device::Channel(channel) => {
+                let channel = lock(&channel);
+                FrozenDevice::Channel(channel.save(), channel.device().save())
+            }
+        });
+        (devices.collect(), self.ram)
     }
 
     /// Lo que hay que añadir a la línea de órdenes para que Linux encuentre los dispositivos.
     pub fn kernel_parameters(&self) -> String {
         (0u64..)
             .zip(LINES)
-            .take(self.slots.len())
+            .take(self.devices.len())
             .map(|(index, line)| {
                 let address = FIRST_ADDRESS + index * WINDOW;
                 format!(" virtio_mmio.device=4K@{address:#x}:{line}")
@@ -133,37 +152,97 @@ impl Bus {
 
     /// Devuelve `false` si ahí no hay nadie.
     pub fn read(&self, address: u64, data: &mut [u8]) -> bool {
-        match self.find(address) {
-            Some((slot, _, offset)) => {
-                lock(&slot.registers).read(offset, data);
-                true
-            }
-            None => false,
+        let Some((index, offset)) = locate(address) else {
+            return false;
+        };
+        match self.devices.get(index) {
+            Some(Device::Disk(disk)) => disk.read(offset, data),
+            Some(Device::Channel(channel)) => lock(channel).read(offset, data),
+            None => return false,
         }
+        true
     }
 
     /// Devuelve la línea que hay que activar, si el dispositivo pide interrupción.
-    pub fn write(&self, address: u64, data: &[u8]) -> Result<Option<u32>> {
-        let Some((slot, line, offset)) = self.find(address) else {
+    pub fn write(&mut self, address: u64, data: &[u8]) -> Result<Option<u32>> {
+        let Some((index, offset)) = locate(address) else {
             return Ok(None);
         };
-        let interrupt = lock(&slot.registers)
-            .write(offset, data, &self.ram)
-            .map_err(|source| Error::Device {
-                name: slot.name,
-                source,
-            })?;
-        Ok(interrupt.then_some(line))
+        let Some(device) = self.devices.get_mut(index) else {
+            return Ok(None);
+        };
+        let result = match device {
+            Device::Disk(disk) => disk.write(offset, data, &self.ram),
+            Device::Channel(channel) => lock(channel).write(offset, data, &self.ram),
+        };
+        let interrupt = result.map_err(|source| Error::Device {
+            name: device.name(),
+            source,
+        })?;
+        Ok(LINES.get(index).copied().filter(|_| interrupt))
     }
+}
 
-    fn find(&self, address: u64) -> Option<(&Slot, u32, u64)> {
-        let offset = address.checked_sub(FIRST_ADDRESS)?;
-        let index = usize::try_from(offset / WINDOW).ok()?;
-        Some((self.slots.get(index)?, *LINES.get(index)?, offset % WINDOW))
-    }
+/// Qué dispositivo hay en una dirección y qué registro suyo es.
+fn locate(address: u64) -> Option<(usize, u64)> {
+    let offset = address.checked_sub(FIRST_ADDRESS)?;
+    let index = usize::try_from(offset / WINDOW).ok()?;
+    Some((index, offset % WINDOW))
 }
 
 /// Un pánico en otro hilo ya para la máquina por su lado; aquí no hay que añadir el segundo.
 pub(crate) fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mt_kvm::PAGE_SIZE;
+
+    #[test]
+    fn draining_finishes_what_the_guest_asked_without_notifying() {
+        let memory = Arc::new(GuestMemory::new(0x10000).unwrap());
+        let mut bus = Bus::new(Ram(Arc::clone(&memory)));
+        let base = tempfile::tempfile().unwrap();
+        base.set_len(PAGE_SIZE).unwrap();
+        let disk = Overlay::new(base, tempfile::tempfile().unwrap()).unwrap();
+        bus.attach(Device::Disk(Mmio::new(Block::new(disk))))
+            .unwrap();
+        // Lo que hace un controlador: aceptar virtio 1, configurar la cola y ponerse en marcha.
+        let registers: [(u64, u32); 9] = [
+            (0x24, 1),
+            (0x20, 1),
+            (0x70, 0xb),
+            (0x38, 4),
+            (0x80, 0x1000),
+            (0x90, 0x2000),
+            (0xa0, 0x3000),
+            (0x44, 1),
+            (0x70, 0xf),
+        ];
+        for (register, value) in registers {
+            let line = bus.write(FIRST_ADDRESS + register, &value.to_le_bytes());
+            assert_eq!(line.unwrap(), None);
+        }
+        assert_eq!(bus.drain().unwrap(), [0; 0]);
+
+        // Una operación que no existe: cabecera de 16 bytes y un byte para el resultado.
+        const STATUS: u64 = 0x5000;
+        const UNSUPPORTED: u8 = 2;
+        memory.write(0x4000, &99u32.to_le_bytes()).unwrap();
+        for (slot, address, len, flags) in
+            [(0x1000, 0x4000u64, 16u32, 1u16), (0x1010, STATUS, 1, 2)]
+        {
+            memory.write(slot, &address.to_le_bytes()).unwrap();
+            memory.write(slot + 8, &len.to_le_bytes()).unwrap();
+            memory.write(slot + 12, &flags.to_le_bytes()).unwrap();
+            memory.write(slot + 14, &1u16.to_le_bytes()).unwrap();
+        }
+        memory.store_u16(0x2002, 1).unwrap();
+        assert_eq!(bus.drain().unwrap(), [LINES[0]]);
+        let mut status = [0xff];
+        memory.read(STATUS, &mut status).unwrap();
+        assert_eq!(status, [UNSUPPORTED]);
+    }
 }

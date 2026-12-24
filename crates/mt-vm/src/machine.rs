@@ -1,10 +1,10 @@
 use crate::boot;
-use crate::bus::{Bus, Ram, lock};
+use crate::bus::{Bus, Device, FrozenDevice, Ram, lock};
 use crate::dump::RegisterDump;
 use crate::error::{Error, Result};
-use mt_devices::virtio::Mmio;
-use mt_devices::{Block, Overlay, Serial, Vsock, Waker};
-use mt_kvm::{Exit, GuestMemory, Kicker, Kvm, Vcpu, Vm};
+use mt_devices::virtio::{Mmio, QueueError};
+use mt_devices::{Block, Overlay, Serial, SerialState, Vsock, Waker};
+use mt_kvm::{Exit, GuestMemory, Kicker, Kvm, Vcpu, Vm, VmState};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,15 +43,23 @@ struct Channel {
 }
 
 impl Channel {
+    fn attach(bus: &mut Bus, vsock: Mmio<Vsock>) -> Result<Self> {
+        let waker = vsock.device().waker();
+        let device = Arc::new(Mutex::new(vsock));
+        let line = bus.attach(Device::Channel(Arc::clone(&device)))?;
+        Ok(Self {
+            device,
+            waker,
+            line,
+        })
+    }
+
     /// Atiende el canal hasta que `stop` valga `true`.
     fn serve(&self, vm: &Vm, ram: &Ram, stop: &AtomicBool) -> Result<()> {
         while !stop.load(Ordering::Acquire) {
             let (interrupt, interest) = lock(&self.device)
                 .service(|vsock, queues| vsock.service(queues, ram))
-                .map_err(|source| Error::Device {
-                    name: "vsock",
-                    source,
-                })?;
+                .map_err(in_device("vsock"))?;
             if interrupt {
                 vm.pulse_irq(self.line)?;
             }
@@ -68,7 +76,16 @@ pub struct Machine<W> {
     vm: Vm,
     serial: Serial<W>,
     bus: Bus,
-    vsock: Option<Channel>,
+    channel: Option<Channel>,
+}
+
+/// Una máquina parada, sin nada de KVM: su memoria, su disco y el estado de todo lo demás.
+#[derive(Debug)]
+pub struct Frozen {
+    memory: Ram,
+    vm: VmState,
+    serial: SerialState,
+    devices: Vec<FrozenDevice>,
 }
 
 impl<W: Write> Machine<W> {
@@ -112,20 +129,10 @@ impl<W: Write> Machine<W> {
         vcpu.set_cpuid(&boot::single_cpu(kvm.supported_cpuid()?))?;
         let mut bus = Bus::new(Ram(Arc::clone(&memory)));
         if let Some(disk) = config.disk {
-            let disk = Mmio::new(Block::new(disk));
-            bus.attach("disk", Arc::new(Mutex::new(disk)))?;
+            bus.attach(Device::Disk(Mmio::new(Block::new(disk))))?;
         }
-        let vsock = match config.vsock {
-            Some(vsock) => {
-                let waker = vsock.waker();
-                let device = Arc::new(Mutex::new(Mmio::new(vsock)));
-                let line = bus.attach("vsock", Arc::clone(&device))?;
-                Some(Channel {
-                    device,
-                    waker,
-                    line,
-                })
-            }
+        let channel = match config.vsock {
+            Some(vsock) => Some(Channel::attach(&mut bus, Mmio::new(vsock))?),
             None => None,
         };
         load(&mut vcpu, &memory, &bus)?;
@@ -134,20 +141,65 @@ impl<W: Write> Machine<W> {
             vm,
             serial: Serial::new(console),
             bus,
-            vsock,
+            channel,
         })
     }
 
-    /// Pasa el invitado a una máquina de KVM nueva y suelta la de antes, sin que lo note: su
-    /// memoria y sus dispositivos son los mismos. Solo vale tras [`Outcome::Interrupted`], y los
-    /// [`Kicker`] que se hubieran sacado dejan de servir.
-    pub fn rebuild(&mut self) -> Result<()> {
-        let state = self.vm.save(&self.vcpu)?;
-        let (vm, mut vcpu) = create(&Kvm::open()?, &self.bus.ram().0)?;
+    /// Congela la máquina. Solo vale tras [`Outcome::Interrupted`]. Las conexiones abiertas con el
+    /// agente se cierran; lo demás sigue como estaba al pasar por [`Machine::resume`].
+    pub fn freeze(mut self) -> Result<Frozen> {
+        // Las interrupciones de lo que se acaba aquí forman parte del estado que se guarda después.
+        for line in self.bus.drain()? {
+            self.vm.pulse_irq(line)?;
+        }
+        let vm = self.vm.save(&self.vcpu)?;
+        let (devices, memory) = self.bus.freeze();
+        Ok(Frozen {
+            memory,
+            vm,
+            serial: self.serial.save(),
+            devices,
+        })
+    }
+
+    /// Pone en marcha una máquina congelada, sin que el invitado note el tiempo que lo ha estado.
+    /// Lleva un `vsock` nuevo si la original tenía canal.
+    pub fn resume(frozen: Frozen, mut vsock: Option<Vsock>, console: W) -> Result<Self> {
+        let Frozen {
+            memory,
+            vm: state,
+            serial,
+            devices,
+        } = frozen;
+        let mut bus = Bus::new(memory.clone());
+        let mut channel = None;
+        for device in devices {
+            match device {
+                FrozenDevice::Disk(registers, disk) => {
+                    let disk = Mmio::restore(Block::new(disk), registers, &memory)
+                        .map_err(in_device("disk"))?;
+                    bus.attach(Device::Disk(disk))?;
+                }
+                FrozenDevice::Channel(registers, state) => {
+                    let vsock = vsock.take().ok_or(Error::ChannelMismatch)?.resume(state);
+                    let vsock =
+                        Mmio::restore(vsock, registers, &memory).map_err(in_device("vsock"))?;
+                    channel = Some(Channel::attach(&mut bus, vsock)?);
+                }
+            }
+        }
+        if vsock.is_some() {
+            return Err(Error::ChannelMismatch);
+        }
+        let (vm, mut vcpu) = create(&Kvm::open()?, &memory.0)?;
         vm.restore(&mut vcpu, &state)?;
-        self.vcpu = vcpu;
-        self.vm = vm;
-        Ok(())
+        Ok(Self {
+            vcpu,
+            vm,
+            serial: Serial::restore(console, serial),
+            bus,
+            channel,
+        })
     }
 
     #[must_use]
@@ -162,15 +214,16 @@ impl<W: Write> Machine<W> {
             vm,
             serial,
             bus,
-            vsock,
+            channel,
         } = self;
-        let Some(channel) = vsock else {
+        let Some(channel) = channel else {
             return run_vcpu(vcpu, vm, serial, bus);
         };
         let stop = AtomicBool::new(false);
         let kicker = vcpu.kicker();
+        let ram = bus.ram().clone();
         thread::scope(|scope| {
-            let (vm, ram, stop, channel) = (&*vm, bus.ram(), &stop, &*channel);
+            let (vm, ram, stop, channel) = (&*vm, &ram, &stop, &*channel);
             let worker = scope.spawn(move || {
                 let result = channel.serve(vm, ram, stop);
                 // Sin canal, la máquina no sirve: que `run` acabe y lo cuente.
@@ -190,6 +243,10 @@ impl<W: Write> Machine<W> {
     }
 }
 
+fn in_device(name: &'static str) -> impl FnOnce(QueueError) -> Error {
+    move |source| Error::Device { name, source }
+}
+
 fn create(kvm: &Kvm, memory: &Arc<GuestMemory>) -> Result<(Vm, Vcpu)> {
     let vm = kvm.create_vm(Arc::clone(memory))?;
     vm.create_interrupt_controller()?;
@@ -201,7 +258,7 @@ fn run_vcpu<W: Write>(
     vcpu: &mut Vcpu,
     vm: &Vm,
     serial: &mut Serial<W>,
-    bus: &Bus,
+    bus: &mut Bus,
 ) -> Result<Outcome> {
     let reason = loop {
         match vcpu.run()? {

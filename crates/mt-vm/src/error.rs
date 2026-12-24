@@ -24,6 +24,8 @@ pub enum Error {
         #[source]
         source: QueueError,
     },
+    #[error("a machine frozen with a channel needs a new one, and only then")]
+    ChannelMismatch,
     #[error("waiting on the guest channel failed: {0}")]
     Channel(#[source] io::Error),
     #[error("the vCPU stopped: {reason}\n{registers}")]

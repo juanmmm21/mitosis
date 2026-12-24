@@ -125,7 +125,7 @@ fn a_kick_before_running_is_not_lost() {
 
 #[test]
 #[ignore = "needs /dev/kvm"]
-fn a_program_goes_on_where_it_was_in_a_new_machine() {
+fn a_program_goes_on_where_it_was_after_freezing() {
     let console = Console::default();
     // Cuenta en un registro vectorial y escribe cada valor, así que casi todos los cortes caen con
     // un acceso a medias.
@@ -150,7 +150,8 @@ fn a_program_goes_on_where_it_was_in_a_new_machine() {
         let total = console.0.lock().unwrap().len();
         assert!(total > written, "the guest made no progress");
         written = total;
-        machine.rebuild().unwrap();
+        let frozen = machine.freeze().unwrap();
+        machine = Machine::resume(frozen, None, console.clone()).unwrap();
     }
     let bytes = console.0.lock().unwrap();
     let wrong = (0usize..).zip(bytes.iter()).find(|(n, b)| **b != *n as u8);
@@ -159,13 +160,37 @@ fn a_program_goes_on_where_it_was_in_a_new_machine() {
 
 #[test]
 #[ignore = "needs /dev/kvm"]
-fn a_machine_that_finished_cannot_move() {
+fn the_serial_port_keeps_its_registers_after_freezing() {
+    let code = [
+        0xba, 0xff, 0x03, 0, 0, // mov edx, 0x3ff: el registro que el puerto solo guarda
+        0xb0, b'Z', // mov al, 'Z'
+        0xee, // out dx, al
+        0xba, 0xff, 0x03, 0, 0,    // otra: mov edx, 0x3ff
+        0xec, // in al, dx
+        0xba, 0xf8, 0x03, 0, 0,    // mov edx, 0x3f8
+        0xee, // out dx, al
+        0xeb, 0xf2, // jmp otra
+    ];
+    let mut machine = Machine::bare(bare_config(), &code, Console::default()).unwrap();
+    let outcome = run_for(&mut machine, Duration::from_millis(50));
+    assert_eq!(outcome.unwrap(), Outcome::Interrupted);
+    let console = Console::default();
+    let mut machine = Machine::resume(machine.freeze().unwrap(), None, console.clone()).unwrap();
+    let outcome = run_for(&mut machine, Duration::from_millis(50));
+    assert_eq!(outcome.unwrap(), Outcome::Interrupted);
+    let text = console.text();
+    assert!(!text.is_empty() && text.bytes().all(|byte| byte == b'Z'));
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_machine_that_finished_cannot_be_frozen() {
     let code = [0xb0, 0xfe, 0xe6, 0x64]; // mov al, 0xfe; out 0x64, al
     let mut machine = Machine::bare(bare_config(), &code, Console::default()).unwrap();
     let outcome = run_for(&mut machine, Duration::from_millis(500));
     assert_eq!(outcome.unwrap(), Outcome::Finished);
     assert!(matches!(
-        machine.rebuild(),
+        machine.freeze(),
         Err(Error::Kvm(mt_kvm::Error::UnfinishedExit))
     ));
 }
@@ -249,15 +274,19 @@ fn linux_runs_from_the_base_image_without_changing_it() {
     );
 }
 
-/// Una máquina con disco y canal; hay que ponerla en marcha para que el agente conteste.
-fn machine_with_agent() -> (Machine<Console>, Connector) {
-    let base = std::fs::File::open(path("MITOSIS_DISK")).unwrap();
-    let disk = Overlay::new(base, tempfile::tempfile().unwrap()).unwrap();
+fn channel() -> (Vsock, Connector) {
     let ports = VsockPorts {
         agent: AGENT_PORT,
         ready: READY_PORT,
     };
-    let (vsock, connector) = Vsock::new(ports, None).unwrap();
+    Vsock::new(ports, None).unwrap()
+}
+
+/// Una máquina con disco y canal; hay que ponerla en marcha para que el agente conteste.
+fn machine_with_agent() -> (Machine<Console>, Connector) {
+    let base = std::fs::File::open(path("MITOSIS_DISK")).unwrap();
+    let disk = Overlay::new(base, tempfile::tempfile().unwrap()).unwrap();
+    let (vsock, connector) = channel();
     let initramfs = Initramfs::with_init(&input("MITOSIS_INIT")).unwrap();
     let machine = Machine::linux(
         Config {
@@ -299,64 +328,172 @@ fn files_go_in_and_come_out() {
     assert!(connector.connect().is_err());
 }
 
-/// Ejecuta una orden de shell en el invitado y devuelve lo que escribe.
-fn shell(connector: &Connector, script: &str) -> String {
+fn try_shell(connector: &Connector, script: &str) -> Result<String, ClientError> {
     let command = Command {
         arguments: ["sh", "-c", script].map(Into::into).to_vec(),
         ..Command::default()
     };
     let mut text = Vec::new();
-    let client = Client::new(connector.connect().unwrap());
-    let status = client.run(command, None, |output| {
-        let (Output::Stdout(data) | Output::Stderr(data)) = output;
-        text.extend_from_slice(data);
-        Ok(())
-    });
+    let status = Client::new(connector.connect().map_err(ClientError::Local)?).run(
+        command,
+        None,
+        |output| {
+            let (Output::Stdout(data) | Output::Stderr(data)) = output;
+            text.extend_from_slice(data);
+            Ok(())
+        },
+    )?;
     let text = String::from_utf8(text).unwrap();
-    assert_eq!(status.unwrap(), ExitStatus::Code(0), "{text}");
-    text
+    assert_eq!(status, ExitStatus::Code(0), "{text}");
+    Ok(text)
 }
 
-/// Corre la máquina a trozos mientras `work` habla con ella, con `between` en cada corte.
-fn run_in_slices<T: Send + 'static>(
-    machine: &mut Machine<Console>,
+/// El canal de la máquina, que cambia cada vez que se congela.
+#[derive(Clone)]
+struct Line(Arc<Mutex<Connector>>);
+
+impl Line {
+    fn new(connector: Connector) -> Self {
+        Self(Arc::new(Mutex::new(connector)))
+    }
+
+    fn current(&self) -> Connector {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// Ejecuta una orden de shell, repitiéndola entera cada vez que la congelación la corta.
+    fn shell(&self, script: &str) -> String {
+        loop {
+            match try_shell(&self.current(), script) {
+                Ok(text) => return text,
+                Err(ClientError::Refused(reason)) => panic!("{reason}"),
+                Err(_) => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+
+    fn freeze_and_resume(&self, machine: Machine<Console>) -> Machine<Console> {
+        let (vsock, connector) = channel();
+        let frozen = machine.freeze().unwrap();
+        *self.0.lock().unwrap() = connector;
+        Machine::resume(frozen, Some(vsock), Console::default()).unwrap()
+    }
+}
+
+/// Corre la máquina a trozos de `slice` mientras `work` habla con ella, congelándola en cada corte.
+/// Devuelve también cuántas veces lo hizo.
+fn freeze_during<T: Send + 'static>(
+    mut machine: Machine<Console>,
+    line: &Line,
+    slice: Duration,
     work: impl FnOnce() -> T + Send + 'static,
-    mut between: impl FnMut(&mut Machine<Console>),
-) -> T {
+) -> (T, u32) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let work = thread::spawn(work);
+    let mut times = 0;
     while !work.is_finished() {
         assert!(Instant::now() < deadline, "the guest stopped answering");
-        let outcome = run_for(machine, Duration::from_millis(40));
+        let outcome = run_for(&mut machine, slice);
         assert_eq!(outcome.unwrap(), Outcome::Interrupted);
-        between(machine);
+        machine = line.freeze_and_resume(machine);
+        times += 1;
     }
-    work.join().unwrap()
+    (work.join().unwrap(), times)
 }
 
 #[test]
 #[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
-fn linux_does_not_notice_that_its_machine_is_replaced() {
-    let (mut machine, connector) = machine_with_agent();
-    let mut moves = 0;
-    // Disco, canal, temporizadores y registros vectoriales, con la máquina cambiando sin parar.
+fn linux_does_not_notice_that_it_is_frozen() {
+    let (machine, connector) = machine_with_agent();
+    let line = Line::new(connector);
+    // Disco, temporizadores y registros vectoriales, desde el arranque y sin parar de congelarla. El
+    // trabajo va por su cuenta porque la conexión que lo lanza no sobrevive, y es él quien dice que ha
+    // empezado: hasta que tiene su propia sesión, el corte también lo mata.
+    let guest = line.clone();
     let work = move || {
-        shell(
-            &connector,
-            "for i in $(seq 100); do echo $i; sleep 0.01; done
-             head -c 30000000 /dev/urandom > /srv/data
-             sync
-             echo 3 > /proc/sys/vm/drop_caches
-             sha256sum < /srv/data > /srv/first
-             echo 3 > /proc/sys/vm/drop_caches
-             sha256sum < /srv/data | cmp - /srv/first && echo same",
-        )
+        guest.shell(
+            "setsid sh -c '
+                 mkdir /srv/started || exit 0
+                 exec > /srv/log 2>&1
+                 for i in $(seq 100); do echo $i; sleep 0.01; done
+                 head -c 30000000 /dev/urandom > /srv/data
+                 sync
+                 echo 3 > /proc/sys/vm/drop_caches
+                 sha256sum < /srv/data > /srv/first
+                 echo 3 > /proc/sys/vm/drop_caches
+                 sha256sum < /srv/data | cmp - /srv/first && echo same
+                 touch /srv/done
+             ' > /dev/null 2>&1 < /dev/null &
+             until test -e /srv/started; do sleep 0.001; done",
+        );
+        while guest.shell("test -e /srv/done && echo yes || echo no") == "no\n" {
+            thread::sleep(Duration::from_millis(5));
+        }
+        guest.shell("cat /srv/log; dmesg | grep -iE 'error|stall|lockup|hung' || true")
     };
-    let text = run_in_slices(&mut machine, work, |machine| {
-        machine.rebuild().unwrap();
-        moves += 1;
-    });
+    let (text, times) = freeze_during(machine, &line, Duration::from_millis(40), work);
     let expected: String = (1..=100).map(|n| format!("{n}\n")).collect();
     assert_eq!(text, expected + "same\n");
-    assert!(moves >= 10, "{moves}");
+    assert!(times >= 10, "{times}");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn freezing_cuts_open_connections_on_both_sides() {
+    let (mut machine, connector) = machine_with_agent();
+    let line = Line::new(connector);
+    for _ in 0..10 {
+        // Un programa que no acaba solo, cortado mientras manda datos sin parar.
+        let (started, wait) = mpsc::channel();
+        let old = line.current();
+        let flood = thread::spawn(move || {
+            let command = Command {
+                arguments: ["cat", "/dev/zero"].map(Into::into).to_vec(),
+                ..Command::default()
+            };
+            Client::new(old.connect().unwrap()).run(command, None, |_| {
+                let _ = started.send(());
+                Ok(())
+            })
+        });
+        let kicker = machine.kicker();
+        let stop = thread::spawn(move || {
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            kicker.kick();
+            wait
+        });
+        let outcome = run_for(&mut machine, Duration::from_secs(15));
+        assert_eq!(outcome.unwrap(), Outcome::Interrupted);
+        stop.join().unwrap();
+        machine = line.freeze_and_resume(machine);
+        assert!(flood.join().unwrap().is_err(), "the connection survived");
+
+        // El agente se entera y mata el programa, y la conexión nueva no cae con las viejas.
+        let new = line.current();
+        let kicker = machine.kicker();
+        let (answer, check) = mpsc::channel();
+        thread::spawn(move || {
+            let left = "for i in $(seq 200); do
+                            pidof cat > /dev/null || { echo gone; exit; }
+                            sleep 0.01
+                        done; echo alive";
+            answer.send(try_shell(&new, left)).unwrap();
+            kicker.kick();
+        });
+        let outcome = run_for(&mut machine, Duration::from_secs(10));
+        assert_eq!(outcome.unwrap(), Outcome::Interrupted);
+        let left = check.try_recv().expect("the agent never answered");
+        assert_eq!(left.unwrap(), "gone\n");
+    }
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn a_frozen_machine_with_a_channel_needs_another_one() {
+    let (mut machine, _connector) = machine_with_agent();
+    let outcome = run_for(&mut machine, Duration::from_millis(100));
+    assert_eq!(outcome.unwrap(), Outcome::Interrupted);
+    let frozen = machine.freeze().unwrap();
+    let resumed = Machine::resume(frozen, None, Console::default());
+    assert!(matches!(resumed, Err(Error::ChannelMismatch)));
 }

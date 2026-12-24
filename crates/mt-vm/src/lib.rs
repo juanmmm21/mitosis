@@ -11,6 +11,6 @@ mod machine;
 pub use dump::RegisterDump;
 pub use error::{Error, Result};
 pub use initramfs::Initramfs;
-pub use machine::{Config, Machine, Outcome};
+pub use machine::{Config, Frozen, Machine, Outcome};
 pub use mt_devices::{Connector, Overlay, Vsock, VsockPorts};
 pub use mt_kvm::Kicker;
