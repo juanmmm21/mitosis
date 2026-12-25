@@ -38,6 +38,9 @@ struct Options {
     /// Reachable while preparing
     #[arg(long)]
     allow: Vec<Destination>,
+    /// Processors of every machine
+    #[arg(long, default_value_t = 1)]
+    cpus: u8,
     /// Guest memory in MiB
     #[arg(long, default_value_t = 1536)]
     memory: u64,
@@ -73,7 +76,7 @@ fn main() {
         // La plantilla, un clon cada vez y sus procesos.
         memory: 2 * memory + (192 << 20),
         room: memory,
-        cpus: 2,
+        cpus: u32::from(options.cpus) + 1,
     };
     let program = PathBuf::from(env!("CARGO_BIN_EXE_mitosis"));
     let supervisor = Supervisor::with_program(program, options.scratch, Some(limits)).unwrap();
@@ -86,7 +89,7 @@ fn main() {
         init: &path("MITOSIS_INIT"),
         disk: &path("MITOSIS_DISK"),
         memory,
-        cpus: 1,
+        cpus: options.cpus,
         command_line: "console=ttyS0 reboot=k panic=-1 quiet",
         verbose: false,
     });

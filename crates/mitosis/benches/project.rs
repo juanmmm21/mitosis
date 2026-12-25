@@ -44,6 +44,9 @@ struct Options {
     /// Clones working at the same time
     #[arg(long, default_value_t = 2)]
     clones: u32,
+    /// Processors of every machine
+    #[arg(long, default_value_t = 1)]
+    cpus: u8,
     /// Guest memory in MiB
     #[arg(long, default_value_t = 1536)]
     memory: u64,
@@ -109,7 +112,7 @@ fn main() {
         // La plantilla puede llegar a ser la RAM entera, y cada clon trae además su proceso.
         memory: memory + u64::from(options.clones) * (room + (64 << 20)) + (128 << 20),
         room,
-        cpus: options.clones + 1,
+        cpus: options.clones * u32::from(options.cpus) + 1,
     };
     let program = PathBuf::from(env!("CARGO_BIN_EXE_mitosis"));
     let supervisor = Supervisor::with_program(program, options.scratch, Some(limits)).unwrap();
@@ -123,7 +126,7 @@ fn main() {
         init: &path("MITOSIS_INIT"),
         disk: &path("MITOSIS_DISK"),
         memory,
-        cpus: 1,
+        cpus: options.cpus,
         command_line: "console=ttyS0 reboot=k panic=-1 quiet",
         verbose: false,
     });

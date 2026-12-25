@@ -7,7 +7,7 @@
 mod common;
 
 use clap::Parser;
-use common::{boot, boot_with, reaching, shell, supervisor};
+use common::{boot_with, boot_with_cpus, reaching, shell, supervisor};
 use mitosis::Running;
 use mt_vm::Template;
 use std::fs;
@@ -40,6 +40,9 @@ struct Options {
     /// Idle clones kept alive at once to measure their memory
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(2..))]
     together: u32,
+    /// Processors of every machine
+    #[arg(long, default_value_t = 1)]
+    cpus: u8,
     /// Always passed by `cargo bench`
     #[arg(long, hide = true)]
     bench: bool,
@@ -145,12 +148,12 @@ fn answer(machine: &Running) {
     shell(machine, "true");
 }
 
-fn measure_boot(times: u32) {
+fn measure_boot(times: u32, cpus: u8) {
     let mut first_answer = Samples::new("boot to first answer", Some(BOOT_TARGET));
     let mut freeze = Samples::new("freeze a booted machine", None);
     for round in 0..=times {
         let machine = first_answer.time(|| {
-            let machine = boot();
+            let machine = boot_with_cpus(supervisor(), cpus);
             answer(&machine);
             machine
         });
@@ -283,14 +286,14 @@ fn main() {
         "{:<34}{:>5}{:>9}{:>9}{:>9}",
         "time (ms)", "runs", "median", "p95", "max"
     );
-    measure_boot(options.boots);
-    let original = boot();
+    measure_boot(options.boots, options.cpus);
+    let original = boot_with_cpus(supervisor(), options.cpus);
     answer(&original);
     let template = original.freeze().unwrap();
     measure_clones(&template, options.clones);
 
     // Con otra plantilla: la de antes ya ha crecido con sus clones.
-    let original = boot();
+    let original = boot_with_cpus(supervisor(), options.cpus);
     answer(&original);
     let template = original.freeze().unwrap();
     println!(
