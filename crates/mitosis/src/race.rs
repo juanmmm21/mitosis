@@ -11,6 +11,7 @@ use mitosis::{
     Project, ProjectError, Recipe, Report, Running, Supervisor, try_out,
 };
 use mt_protocol::{ExitStatus, Output};
+use mt_vm::MAX_CPUS;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::net::UnixListener;
@@ -80,6 +81,11 @@ pub struct RaceArgs {
     test_timeout: u64,
     #[command(flatten)]
     linux: LinuxArgs,
+    /// Processors of every machine, also while preparing
+    ///
+    /// All the machines together never use more than the agents or these, whichever is more, plus one.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=i64::from(MAX_CPUS)))]
+    cpus: u8,
     /// Root disk: an ext4 image with git and whatever the project needs
     #[arg(long, env = "MITOSIS_DISK")]
     disk: PathBuf,
@@ -226,7 +232,8 @@ impl RaceArgs {
             // La plantilla puede llegar a ser la RAM entera.
             memory: memory + u64::from(self.agents) * (room + CLONE_OVERHEAD) + FAMILY_OVERHEAD,
             room,
-            cpus: self.agents + 1,
+            // Los agentes pasan casi todo el rato esperando al modelo: sus vCPU se reparten estas.
+            cpus: self.agents.max(self.cpus.into()) + 1,
         }
     }
 
@@ -247,7 +254,7 @@ impl RaceArgs {
             init: &self.linux.init,
             disk: &self.disk,
             memory: self.linux.memory_size(),
-            cpus: 1,
+            cpus: self.cpus,
             command_line: &self.linux.command_line(),
             verbose: self.linux.verbose,
         })?;
