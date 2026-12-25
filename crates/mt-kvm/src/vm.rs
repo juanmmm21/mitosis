@@ -7,7 +7,7 @@ use crate::sys::{
 use crate::vcpu::Vcpu;
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Tres páginas que KVM necesita en Intel, en un hueco del espacio físico sin RAM ni dispositivos.
 const TSS_ADDRESS: u64 = 0xfffb_d000;
@@ -151,6 +151,7 @@ impl Kvm {
                 msr_indices: self.msr_indices()?,
             }),
             run_size: run_size as usize,
+            pulse: Mutex::new(()),
         };
         // SAFETY: la región apunta a un mapa vivo que `VmShared` mantiene mientras exista la máquina.
         unsafe {
@@ -185,6 +186,7 @@ pub(crate) struct VmShared {
 pub struct Vm {
     shared: Arc<VmShared>,
     run_size: usize,
+    pulse: Mutex<()>,
 }
 
 impl Vm {
@@ -201,6 +203,9 @@ impl Vm {
 
     /// Interrupción por flanco: sube y baja la línea.
     pub fn pulse_irq(&self, irq: u32) -> Result<()> {
+        // De uno en uno: subir una línea que otro hilo aún no ha bajado no es un flanco, y el aviso se
+        // perdería.
+        let _turn = self.pulse.lock().unwrap_or_else(PoisonError::into_inner);
         for level in [1, 0] {
             let line = IrqLevel { irq, level };
             // SAFETY: puntero a una estructura viva del tamaño que lee KVM.

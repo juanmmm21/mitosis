@@ -310,14 +310,20 @@ impl Vcpu {
         self.area
             .runner
             .store(unsafe { libc::gettid() }, Ordering::SeqCst);
-        // SAFETY: sin argumento; la memoria del invitado sigue viva por `vm`.
-        let result = unsafe { libc::ioctl(self.raw(), sys::RUN as libc::Ioctl, 0) };
-        let failure = (result < 0).then(io::Error::last_os_error);
+        let failure = loop {
+            // SAFETY: sin argumento; la memoria del invitado sigue viva por `vm`.
+            let result = unsafe { libc::ioctl(self.raw(), sys::RUN as libc::Ioctl, 0) };
+            let failure = (result < 0).then(io::Error::last_os_error);
+            // Así acaba la espera de una vCPU a la que otra acaba de encender: ahora sí puede correr.
+            if failure.as_ref().and_then(io::Error::raw_os_error) != Some(libc::EAGAIN) {
+                break failure;
+            }
+        };
         self.area.runner.store(0, Ordering::SeqCst);
 
         if let Some(source) = failure {
             return match source.raw_os_error() {
-                Some(libc::EINTR | libc::EAGAIN) => {
+                Some(libc::EINTR) => {
                     self.area.immediate_exit().store(0, Ordering::SeqCst);
                     // KVM termina el acceso anterior antes de mirar si tiene que parar.
                     self.settled = true;
