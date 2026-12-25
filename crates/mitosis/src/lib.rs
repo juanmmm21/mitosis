@@ -2,6 +2,7 @@
 
 mod agent;
 mod allow;
+mod call;
 mod console;
 mod control;
 mod excerpt;

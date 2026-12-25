@@ -2,7 +2,8 @@
 //!
 //! Está hecho a mano porque de MCP solo hace falta esto: presentarse y servir herramientas.
 
-use crate::tools::{Call, Stop, Toolbox};
+use crate::call::{Call, Stop};
+use crate::tools::Toolbox;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};

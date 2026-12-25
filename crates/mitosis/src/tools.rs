@@ -1,16 +1,13 @@
 //! Las manos de un agente dentro de su máquina (ADR 0003): ejecutar, leer, escribir, cambiar y buscar.
 
+use crate::call::{Call, Stop, shell};
 use crate::excerpt::{Bounded, Excerpt, MAX_TEXT, Window, readable};
 use mt_protocol::{Client, ClientError, Command, ExitStatus, Output, Search};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::fmt;
-use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::thread;
 use std::time::Duration;
 
 pub const NAMES: [&str; 5] = ["run", "read_file", "write_file", "edit_file", "search"];
@@ -22,8 +19,6 @@ const FILE_LIMIT: Duration = Duration::from_secs(60);
 const DEFAULT_LINES: u64 = 2000;
 /// Lo más que se cambia de una vez: hay que traerlo entero.
 const MAX_EDITED: usize = 8 << 20;
-/// Un modelo escribe para bash, pero una imagen mínima puede no traerlo.
-const SHELL: &str = r#"command -v bash >/dev/null && exec bash -c "$1"; exec sh -c "$1""#;
 
 type Connect = dyn Fn() -> Result<UnixStream, String> + Send + Sync;
 
@@ -38,70 +33,6 @@ impl fmt::Debug for Toolbox {
         f.debug_struct("Toolbox")
             .field("directory", &self.directory)
             .finish_non_exhaustive()
-    }
-}
-
-/// Una llamada en marcha, que se puede cortar desde otro hilo. Al cortar la conexión, el agente de dentro
-/// mata lo que hubiera lanzado.
-#[derive(Debug, Default)]
-pub struct Call {
-    state: Mutex<State>,
-}
-
-#[derive(Debug, Default)]
-struct State {
-    stream: Option<UnixStream>,
-    stopped: Option<Stop>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stop {
-    Cancelled,
-    TimedOut(Duration),
-}
-
-impl Call {
-    /// Corta lo que esté haciendo y lo que intente después. Cuenta el primer motivo.
-    pub fn stop(&self, reason: Stop) {
-        let mut state = self.lock();
-        state.stopped.get_or_insert(reason);
-        if let Some(stream) = &state.stream {
-            // Si ya se había cortado sola, no queda nada que cortar.
-            let _ = stream.shutdown(Shutdown::Both);
-        }
-    }
-
-    pub fn stopped(&self) -> Option<Stop> {
-        self.lock().stopped
-    }
-
-    fn connected(&self, stream: UnixStream) -> Result<Client, Failure> {
-        let copy = stream.try_clone().map_err(ClientError::Local)?;
-        let mut state = self.lock();
-        if state.stopped.is_some() {
-            return Err(ClientError::Closed.into());
-        }
-        state.stream = Some(copy);
-        Ok(Client::new(stream))
-    }
-
-    /// Hace `work` y lo corta si pasa de `limit`.
-    fn within<T: Send>(&self, limit: Duration, work: impl FnOnce() -> T) -> T {
-        thread::scope(|scope| {
-            let (done, wait) = mpsc::channel::<()>();
-            scope.spawn(move || {
-                if wait.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
-                    self.stop(Stop::TimedOut(limit));
-                }
-            });
-            let result = work();
-            drop(done);
-            result
-        })
-    }
-
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -264,9 +195,8 @@ impl Toolbox {
     fn run(&self, arguments: Value, call: &Call) -> Result<String, Failure> {
         let request: Run = parse(arguments)?;
         let directory = self.resolve(request.directory.as_deref().unwrap_or_default());
-        let arguments = ["sh", "-c", SHELL, "sh", &request.command];
         let command = Command {
-            arguments: arguments.map(Into::into).to_vec(),
+            arguments: shell(&request.command),
             directory: directory.into_bytes(),
             ..Command::default()
         };
@@ -367,7 +297,7 @@ impl Toolbox {
     }
 
     fn client(&self, call: &Call) -> Result<Client, Failure> {
-        call.connected((self.connect)().map_err(told)?)
+        Ok(call.connected((self.connect)().map_err(told)?)?)
     }
 
     fn resolve(&self, path: &str) -> String {
@@ -414,6 +344,8 @@ fn replace(before: &str, request: &EditFile) -> Result<(String, usize), &'static
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use std::thread;
 
     fn edit(old: &str, new: &str, replace_all: bool) -> EditFile {
         EditFile {
