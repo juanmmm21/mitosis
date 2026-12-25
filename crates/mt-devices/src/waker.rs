@@ -1,8 +1,11 @@
+use crate::ram::GuestRam;
+use crate::virtio::{Queue, QueueError, VirtioDevice};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use rustix::io::Errno;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Despierta a un hilo que espera en `poll`.
 #[derive(Clone, Debug)]
@@ -19,16 +22,14 @@ impl Waker {
         let _ = rustix::io::write(&*self.0, &1u64.to_ne_bytes());
     }
 
-    /// Espera un aviso o a que alguna fuente esté lista. Con `now`, solo mira. Los avisos se gastan.
-    pub(crate) fn wait<'a>(
-        &self,
-        sources: impl Iterator<Item = (BorrowedFd<'a>, PollFlags)>,
-        now: bool,
-    ) -> io::Result<()> {
+    /// Los avisos se gastan. Sin `limit`, espera lo que haga falta.
+    fn wait(&self, sources: &[(Source, PollFlags)], limit: Option<Duration>) -> io::Result<()> {
         let mut fds = vec![PollFd::from_borrowed_fd(self.0.as_fd(), PollFlags::IN)];
-        fds.extend(sources.map(|(fd, events)| PollFd::from_borrowed_fd(fd, events)));
-        let timeout = now.then(Timespec::default);
-        match poll(&mut fds, timeout.as_ref()) {
+        let others = sources.iter();
+        fds.extend(others.map(|(fd, events)| PollFd::from_borrowed_fd(fd.as_fd(), *events)));
+        // Un plazo que no quepa en el tipo del kernel es como no tenerlo.
+        let limit = limit.and_then(|limit| Timespec::try_from(limit).ok());
+        match poll(&mut fds, limit.as_ref()) {
             Ok(_) | Err(Errno::INTR) => {}
             Err(error) => return Err(error.into()),
         }
@@ -37,4 +38,67 @@ impl Waker {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// Algo abierto fuera a lo que se espera.
+pub(crate) type Source = Arc<dyn AsFd + Send + Sync>;
+
+/// Qué tiene que pasar para que un dispositivo vuelva a tener trabajo, aparte de que lo llamen.
+#[derive(Default)]
+pub struct Interest {
+    unfinished: bool,
+    deadline: Option<Instant>,
+    sources: Vec<(Source, PollFlags)>,
+}
+
+impl Interest {
+    /// Con `unfinished`, no hay nada que esperar: ha quedado trabajo a medias.
+    pub(crate) fn now(unfinished: bool) -> Self {
+        Self {
+            unfinished,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn watch(&mut self, source: Source, events: PollFlags) {
+        self.sources.push((source, events));
+    }
+
+    /// Despierta en `deadline` como muy tarde.
+    pub(crate) fn wake_at(&mut self, deadline: Instant) {
+        self.deadline = Some(self.deadline.map_or(deadline, |other| other.min(deadline)));
+    }
+
+    /// No espera nada: solo despertará si lo llaman.
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self) -> bool {
+        !self.unfinished && self.deadline.is_none() && self.sources.is_empty()
+    }
+
+    /// Espera a que pase algo de eso o a que llegue un aviso.
+    pub fn wait(&self, waker: &Waker) -> io::Result<()> {
+        let left = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
+        let limit = if self.unfinished {
+            Some(Duration::ZERO)
+        } else {
+            self.deadline.map(left)
+        };
+        waker.wait(&self.sources, limit)
+    }
+}
+
+/// Un dispositivo que habla con el exterior. El trabajo lo hace quien llame a [`Outward::service`] desde
+/// su propio hilo; la vCPU solo le avisa.
+pub trait Outward: VirtioDevice {
+    const NAME: &str;
+
+    /// Con qué se despierta a ese hilo.
+    fn waker(&self) -> Waker;
+
+    /// Mueve todo lo que se pueda mover sin esperar. Devuelve si hay que interrumpir y a qué esperar.
+    fn service(
+        &mut self,
+        queues: &mut [Queue],
+        ram: &dyn GuestRam,
+    ) -> Result<(bool, Interest), QueueError>;
 }

@@ -1,5 +1,10 @@
-use super::{GATEWAY_MAC, Mac};
+use super::line::Line;
+use super::packet::{PROTOCOL_ICMP, PROTOCOL_TCP, Packet, checksum, ipv4};
+use super::segment::Segment;
+use super::tcp::Tcp;
+use super::{GATEWAY_MAC, GUEST_MAC, Mac};
 use std::net::Ipv4Addr;
+use std::time::Instant;
 
 const BROADCAST: Mac = [0xff; 6];
 const ETHERNET_HEADER: usize = 14;
@@ -12,42 +17,37 @@ const ARP_FORMAT: [u8; 6] = [0, 1, 0x08, 0, 6, 4];
 const ARP_REQUEST: [u8; 2] = [0, 1];
 const ARP_REPLY: [u8; 2] = [0, 2];
 
-const IPV4_HEADER: usize = 20;
-const DO_NOT_FRAGMENT: u8 = 0x40;
-const TIME_TO_LIVE: u8 = 64;
-const PROTOCOL_ICMP: u8 = 1;
-const PROTOCOL_TCP: u8 = 6;
-
 const ICMP_ECHO_REQUEST: u8 = 8;
 const ICMP_UNREACHABLE: u8 = 3;
 const ICMP_PROHIBITED: u8 = 13;
 
-const TCP_HEADER: usize = 20;
-const TCP_FIN: u8 = 1;
-const TCP_SYN: u8 = 2;
-const TCP_RST: u8 = 4;
-const TCP_ACK: u8 = 16;
-
 /// La puerta de enlace, que es todo lo que hay en la red del invitado.
 ///
-/// Dice dónde está y rechaza lo demás en nombre de quien sea. Callar también cerraría la red, pero cada
+/// Dice dónde está, abre las conexiones TCP que le dejen y rechaza lo demás en nombre de quien sea. Callar también cerraría la red, pero cada
 /// conexión de dentro se quedaría minutos esperando.
 #[derive(Debug)]
 pub(super) struct Gateway {
     address: Ipv4Addr,
+    pub tcp: Tcp,
 }
 
 impl Gateway {
-    pub fn new(address: Ipv4Addr) -> Self {
-        Self { address }
+    pub fn new(address: Ipv4Addr, line: Option<Line>) -> Self {
+        Self {
+            address,
+            tcp: Tcp::new(line),
+        }
     }
 
-    pub fn address(&self) -> Ipv4Addr {
-        self.address
+    /// La siguiente trama que no contesta a ninguna en concreto.
+    pub fn next_frame(&mut self, now: Instant) -> Option<Vec<u8>> {
+        let packet = self.tcp.next_packet(now)?;
+        Some([&GUEST_MAC[..], &GATEWAY_MAC, &KIND_IPV4, &packet].concat())
     }
 
-    /// Lo que se contesta a una trama del invitado. Lo que no se entiende se ignora.
-    pub fn answer(&self, frame: &[u8]) -> Option<Vec<u8>> {
+    /// Atiende una trama del invitado y devuelve lo que haya que contestar en el acto. Lo que no se
+    /// entiende se ignora.
+    pub fn answer(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
         let (header, payload) = frame.split_first_chunk::<ETHERNET_HEADER>()?;
         let [t0, t1, t2, t3, t4, t5, s0, s1, s2, s3, s4, s5, k0, k1] = *header;
         let target = [t0, t1, t2, t3, t4, t5];
@@ -55,7 +55,7 @@ impl Gateway {
         let kind = [k0, k1];
         let answer = match kind {
             KIND_ARP if target == GATEWAY_MAC || target == BROADCAST => self.locate(payload)?,
-            KIND_IPV4 if target == GATEWAY_MAC => self.refuse(&Packet::parse(payload)?)?,
+            KIND_IPV4 if target == GATEWAY_MAC => self.route(&Packet::parse(payload)?)?,
             _ => return None,
         };
         Some([&guest[..], &GATEWAY_MAC, &kind, &answer].concat())
@@ -73,13 +73,16 @@ impl Gateway {
         Some([&ARP_FORMAT[..], &ARP_REPLY, &GATEWAY_MAC, &address, asker].concat())
     }
 
-    fn refuse(&self, packet: &Packet<'_>) -> Option<Vec<u8>> {
+    fn route(&mut self, packet: &Packet<'_>) -> Option<Vec<u8>> {
         match packet.protocol {
-            // Por ICMP no serviría: si llega mientras el programa aún está dentro de `connect`, y aquí
-            // llega así, Linux solo lo apunta y espera a reintentar.
             PROTOCOL_TCP => {
-                let segment = reset(packet)?;
-                Some(ipv4(packet.target, packet.source, PROTOCOL_TCP, &segment))
+                let segment = Segment::parse(packet)?;
+                if self.tcp.receive(&segment) {
+                    return None;
+                }
+                // Por ICMP no serviría: si llega mientras el programa aún está dentro de `connect`, y aquí
+                // llega así, Linux solo lo apunta y espera a reintentar.
+                segment.refusal()
             }
             // A un aviso de error no se le contesta con otro.
             PROTOCOL_ICMP if packet.body.first() != Some(&ICMP_ECHO_REQUEST) => None,
@@ -90,80 +93,6 @@ impl Gateway {
             }
         }
     }
-}
-
-/// Un paquete IPv4 entero, o el primer trozo de uno.
-struct Packet<'a> {
-    source: [u8; 4],
-    target: [u8; 4],
-    protocol: u8,
-    header: &'a [u8],
-    body: &'a [u8],
-}
-
-impl<'a> Packet<'a> {
-    fn parse(payload: &'a [u8]) -> Option<Self> {
-        let fixed = payload.first_chunk::<IPV4_HEADER>()?;
-        let header_len = usize::from(fixed[0] & 0xf) * 4;
-        let total_len = usize::from(u16::from_be_bytes([fixed[2], fixed[3]]));
-        let (header, body) = payload.get(..total_len)?.split_at_checked(header_len)?;
-        let is_later_fragment = u16::from_be_bytes([fixed[6], fixed[7]]) & 0x1fff != 0;
-        if fixed[0] >> 4 != 4
-            || header_len < IPV4_HEADER
-            || checksum(&[header]) != 0
-            || is_later_fragment
-        {
-            return None;
-        }
-        Some(Self {
-            source: [fixed[12], fixed[13], fixed[14], fixed[15]],
-            target: [fixed[16], fixed[17], fixed[18], fixed[19]],
-            protocol: fixed[9],
-            header,
-            body,
-        })
-    }
-}
-
-/// El segmento que corta una conexión, tal y como lo mandaría un equipo sin nadie en ese puerto.
-fn reset(packet: &Packet<'_>) -> Option<Vec<u8>> {
-    let header = packet.body.first_chunk::<TCP_HEADER>()?;
-    let [
-        s0,
-        s1,
-        t0,
-        t1,
-        q0,
-        q1,
-        q2,
-        q3,
-        a0,
-        a1,
-        a2,
-        a3,
-        offset,
-        flags,
-        ..,
-    ] = *header;
-    let header_len = usize::from(offset >> 4) * 4;
-    if header_len < TCP_HEADER || flags & TCP_RST != 0 {
-        return None;
-    }
-    let data = packet.body.len().checked_sub(header_len)?;
-    // Quien ya tiene conexión la reconoce por su propio número; a quien llama hay que confirmarle el suyo.
-    let (sequence, acknowledged, flags) = if flags & TCP_ACK != 0 {
-        ([a0, a1, a2, a3], [0; 4], TCP_RST)
-    } else {
-        let marks = u32::from(flags & TCP_SYN != 0) + u32::from(flags & TCP_FIN != 0);
-        let next = u32::from_be_bytes([q0, q1, q2, q3]).wrapping_add(data as u32 + marks);
-        ([0; 4], next.to_be_bytes(), TCP_RST | TCP_ACK)
-    };
-    let mut segment = [&[t0, t1, s0, s1][..], &sequence, &acknowledged].concat();
-    segment.extend([(TCP_HEADER as u8 / 4) << 4, flags, 0, 0, 0, 0, 0, 0]);
-    let pseudo_header = [0, PROTOCOL_TCP, 0, TCP_HEADER as u8];
-    let sum = checksum(&[&packet.target, &packet.source, &pseudo_header, &segment]);
-    segment[16..18].copy_from_slice(&sum.to_be_bytes());
-    Some(segment)
 }
 
 /// «Prohibido por el administrador», con el principio del paquete para que se sepa de quién era.
@@ -177,33 +106,11 @@ fn prohibited(packet: &Packet<'_>) -> Vec<u8> {
     message
 }
 
-fn ipv4(source: [u8; 4], target: [u8; 4], protocol: u8, body: &[u8]) -> Vec<u8> {
-    let len = ((IPV4_HEADER + body.len()) as u16).to_be_bytes();
-    let mut packet = vec![0x45, 0, len[0], len[1], 0, 0, DO_NOT_FRAGMENT, 0];
-    packet.extend([TIME_TO_LIVE, protocol, 0, 0]);
-    packet.extend(source.into_iter().chain(target));
-    let sum = checksum(&[&packet]);
-    packet[10..12].copy_from_slice(&sum.to_be_bytes());
-    packet.extend(body);
-    packet
-}
-
-/// La suma de Internet de varios tramos seguidos; solo el último puede ser impar. Da cero sobre algo que
-/// ya lleve la suya bien puesta. Ninguno pasa de una trama, así que el acumulador no se desborda.
-fn checksum(parts: &[&[u8]]) -> u16 {
-    let words = parts.iter().flat_map(|part| part.chunks(2));
-    let mut sum: u32 = words
-        .map(|word| u32::from(word[0]) << 8 | word.get(1).copied().map_or(0, u32::from))
-        .sum();
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{GUEST_MAC, MAX_FRAME};
+    use super::super::MAX_FRAME;
+    use super::super::packet::IPV4_HEADER;
+    use super::super::segment::{ACK, FIN, RST, SYN};
     use super::*;
     use proptest::prelude::*;
 
@@ -226,7 +133,7 @@ pub(super) mod tests {
     }
 
     fn answer(frame: &[u8]) -> Option<Vec<u8>> {
-        Gateway::new(ADDRESS).answer(frame)
+        Gateway::new(ADDRESS, None).answer(frame)
     }
 
     fn frame(packet: &[u8]) -> Vec<u8> {
@@ -249,14 +156,6 @@ pub(super) mod tests {
         segment.extend([0x50, flags, 0xff, 0xff, 0, 0, 0, 0]);
         segment.extend(data);
         frame(&ipv4(GUEST, OUTSIDE, PROTOCOL_TCP, &segment))
-    }
-
-    #[test]
-    fn checksum_matches_the_example_of_rfc_1071() {
-        let bytes = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
-        assert_eq!(checksum(&[&bytes]), !0xddf2);
-        assert_eq!(checksum(&[&bytes[..4], &bytes[4..]]), !0xddf2);
-        assert_eq!(checksum(&[&[0x12]]), !0x1200);
     }
 
     #[test]
@@ -284,9 +183,9 @@ pub(super) mod tests {
     fn connections_are_cut_by_whoever_was_called() {
         // Al llamar, cuando ya la había, y al despedirse con datos de por medio.
         for (sent, sequence, acknowledged, flags) in [
-            (tcp(u32::MAX, 0, TCP_SYN, b""), 0, 0, TCP_RST | TCP_ACK),
-            (tcp(7, 99, TCP_ACK, b"data"), 99, 0, TCP_RST),
-            (tcp(7, 0, TCP_FIN, b"data"), 0, 12, TCP_RST | TCP_ACK),
+            (tcp(u32::MAX, 0, SYN, b""), 0, 0, RST | ACK),
+            (tcp(7, 99, ACK, b"data"), 99, 0, RST),
+            (tcp(7, 0, FIN, b"data"), 0, 12, RST | ACK),
         ] {
             let (source, segment) = open(&answer(&sent).unwrap(), PROTOCOL_TCP);
             assert_eq!(source, OUTSIDE);
@@ -298,7 +197,7 @@ pub(super) mod tests {
             let parts = [&OUTSIDE[..], &GUEST, &pseudo_header, &segment];
             assert_eq!(checksum(&parts), 0);
         }
-        assert_eq!(answer(&tcp(7, 0, TCP_RST, b"")), None);
+        assert_eq!(answer(&tcp(7, 0, RST, b"")), None);
     }
 
     #[test]

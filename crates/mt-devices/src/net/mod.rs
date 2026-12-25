@@ -1,12 +1,22 @@
 //! virtio-net sin nada del anfitrión detrás: al otro lado del cable solo está [`Gateway`] (ADR 0003).
 
 mod gateway;
+mod line;
+mod packet;
+mod segment;
+mod tcp;
 
 use crate::ram::GuestRam;
 use crate::virtio::{Queue, QueueError, VirtioDevice};
+use crate::waker::{Interest, Outward, Waker};
 use gateway::Gateway;
+pub use line::{Call, Line, Switchboard};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::io;
 use std::net::Ipv4Addr;
+use std::time::Instant;
+use tcp::Cut;
 
 const DEVICE_ID: u32 = 1;
 const FEATURE_MAC: u64 = 1 << 5;
@@ -18,54 +28,140 @@ const BUFFER_COUNT_AT: usize = 10;
 const MAX_FRAME: usize = 1514;
 /// Respuestas que esperan a que el invitado deje sitio. Las que no caben se pierden, como en un cable.
 const MAX_WAITING: usize = 64;
+/// Tramas por vuelta en cada sentido, para no retener el dispositivo mientras la vCPU quiere tocarlo.
+const FRAMES_PER_ROUND: usize = 128;
 
 type Mac = [u8; 6];
 /// La misma en todas las máquinas, que no comparten red: así un clon no tiene que cambiarla.
 const GUEST_MAC: Mac = *b"\x02mtss\x02";
 const GATEWAY_MAC: Mac = *b"\x02mtss\x01";
 
-/// Tarjeta de red cerrada: se puede hablar con ella y contesta que no a todo.
+/// Tarjeta de red del invitado.
 ///
-/// Como el disco, trabaja en el hilo de la vCPU.
+/// Sin [`Line`] está cerrada: contesta que no a todo. El trabajo se hace en su propio hilo
+/// ([`Outward`]).
 #[derive(Debug)]
 pub struct Net {
+    waker: Waker,
     gateway: Gateway,
     waiting: VecDeque<Vec<u8>>,
 }
 
+/// Lo que tiene que saber otra [`Net`] para seguir con el mismo invitado: las conexiones que tiene por
+/// abiertas y ya no lo están, porque los sockets son de este proceso.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NetState {
+    cuts: Vec<Cut>,
+}
+
 impl Net {
-    /// `gateway` es la dirección por la que el invitado sale a todas partes.
-    #[must_use]
-    pub fn new(gateway: Ipv4Addr) -> Self {
-        Self {
-            gateway: Gateway::new(gateway),
+    /// `gateway` es la dirección por la que el invitado sale a todas partes, y `line`, a quién se le piden
+    /// las conexiones.
+    pub fn new(gateway: Ipv4Addr, line: Option<Line>) -> io::Result<Self> {
+        Ok(Self {
+            waker: Waker::new()?,
+            gateway: Gateway::new(gateway, line),
             waiting: VecDeque::new(),
+        })
+    }
+
+    #[must_use]
+    pub fn save(&self) -> NetState {
+        NetState {
+            cuts: self.gateway.tcp.save(),
         }
     }
 
-    #[must_use]
-    pub fn gateway(&self) -> Ipv4Addr {
-        self.gateway.address()
+    /// Sigue donde lo dejó otra. Hay que llamarla antes de ponerla en marcha.
+    pub fn resume(mut self, state: NetState) -> Result<Self, QueueError> {
+        if self.gateway.tcp.resume(state.cuts) {
+            Ok(self)
+        } else {
+            Err(QueueError::ForeignState)
+        }
     }
 
-    /// Entrega las respuestas que quepan. Devuelve si hay que interrumpir.
-    fn deliver(&mut self, rx: &mut Queue, ram: &dyn GuestRam) -> Result<bool, QueueError> {
+    /// Lo que manda el invitado. Devuelve si hay que interrumpir.
+    fn receive(&mut self, tx: &mut Queue, ram: &dyn GuestRam) -> Result<bool, QueueError> {
         let mut interrupt = false;
-        while !self.waiting.is_empty() {
-            let Some(chain) = rx.pop(ram)? else { break };
+        let mut buffer = [0; MAX_FRAME];
+        for _ in 0..FRAMES_PER_ROUND {
+            let Some(chain) = tx.pop(ram)? else { break };
+            let len = chain
+                .readable
+                .len()
+                .checked_sub(HEADER_SIZE as u64)
+                .ok_or(QueueError::Request("network packet without its header"))?;
+            // Una trama mayor no es un ataque: basta con que dentro suban la MTU. Se pierde y ya está.
+            if let Some(frame) = buffer.get_mut(..len as usize) {
+                chain.readable.read(ram, HEADER_SIZE as u64, frame)?;
+                let answer = self.gateway.answer(frame);
+                if self.waiting.len() < MAX_WAITING {
+                    self.waiting.extend(answer);
+                }
+            }
+            interrupt |= tx.complete(ram, &chain, 0)?;
+        }
+        Ok(interrupt)
+    }
+
+    /// Lo que va hacia el invitado, mientras haya sitio. Devuelve si interrumpirle y si quedó algo por la
+    /// prisa.
+    fn deliver(
+        &mut self,
+        rx: &mut Queue,
+        ram: &dyn GuestRam,
+        now: Instant,
+    ) -> Result<(bool, bool), QueueError> {
+        let mut interrupt = false;
+        for _ in 0..FRAMES_PER_ROUND {
+            let Some(chain) = rx.pop(ram)? else {
+                return Ok((interrupt, false));
+            };
+            let waiting = self.waiting.pop_front();
+            let Some(frame) = waiting.or_else(|| self.gateway.next_frame(now)) else {
+                rx.put_back(chain);
+                return Ok((interrupt, false));
+            };
             if chain.writable.len() < (HEADER_SIZE + MAX_FRAME) as u64 {
                 return Err(QueueError::Request("network buffer smaller than a frame"));
             }
-            let Some(frame) = self.waiting.pop_front() else {
-                break;
-            };
             let mut header = [0; HEADER_SIZE];
             header[BUFFER_COUNT_AT] = 1;
             chain.writable.write(ram, 0, &header)?;
             chain.writable.write(ram, HEADER_SIZE as u64, &frame)?;
             interrupt |= rx.complete(ram, &chain, (HEADER_SIZE + frame.len()) as u32)?;
         }
-        Ok(interrupt)
+        Ok((interrupt, true))
+    }
+}
+
+impl Outward for Net {
+    const NAME: &str = "network card";
+
+    fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
+    fn service(
+        &mut self,
+        queues: &mut [Queue],
+        ram: &dyn GuestRam,
+    ) -> Result<(bool, Interest), QueueError> {
+        let [rx, tx] = queues else {
+            return Err(QueueError::Request("the network has exactly two queues"));
+        };
+        let now = Instant::now();
+        let mut interrupt = self.receive(tx, ram)?;
+        self.gateway.tcp.advance(now);
+        let (delivered, more) = self.deliver(rx, ram, now)?;
+        interrupt |= delivered;
+        // Alguna solo esperaba a mandar la última confirmación.
+        self.gateway.tcp.sweep();
+
+        let mut interest = Interest::now(more || tx.pending(ram)? > 0);
+        self.gateway.tcp.watch(&mut interest);
+        Ok((interrupt, interest))
     }
 }
 
@@ -90,39 +186,23 @@ impl VirtioDevice for Net {
     fn notify(
         &mut self,
         _queue: usize,
-        queues: &mut [Queue],
-        ram: &dyn GuestRam,
+        _queues: &mut [Queue],
+        _ram: &dyn GuestRam,
     ) -> Result<bool, QueueError> {
-        let [rx, tx] = queues else {
-            return Err(QueueError::Request("the network has exactly two queues"));
-        };
-        let mut interrupt = self.deliver(rx, ram)?;
-        let mut buffer = [0; MAX_FRAME];
-        while let Some(chain) = tx.pop(ram)? {
-            let len = chain
-                .readable
-                .len()
-                .checked_sub(HEADER_SIZE as u64)
-                .ok_or(QueueError::Request("network packet without its header"))?;
-            // Una trama mayor no es un ataque: basta con que dentro suban la MTU. Se pierde y ya está.
-            if let Some(frame) = buffer.get_mut(..len as usize) {
-                chain.readable.read(ram, HEADER_SIZE as u64, frame)?;
-                if self.waiting.len() < MAX_WAITING {
-                    self.waiting.extend(self.gateway.answer(frame));
-                }
-            }
-            interrupt |= tx.complete(ram, &chain, 0)?;
-            interrupt |= self.deliver(rx, ram)?;
-        }
-        Ok(interrupt)
+        self.waker.wake();
+        Ok(false)
     }
 
+    /// Las conexiones no siguen: al despertar, el invitado las verá cortarse.
     fn drain(&mut self, queues: &mut [Queue], ram: &dyn GuestRam) -> Result<bool, QueueError> {
-        self.notify(0, queues, ram)
+        // Basta una vuelta: la vCPU está parada y la cola no tiene más sitio que eso.
+        let (interrupt, _) = self.service(queues, ram)?;
+        Ok(interrupt)
     }
 
     fn reset(&mut self) {
         self.waiting.clear();
+        self.gateway.tcp.reset();
     }
 }
 
@@ -153,22 +233,27 @@ mod tests {
             let queues = [&rx, &tx].map(|driver| driver.device_queue(&ram));
             Self {
                 ram,
-                device: Net::new(GATEWAY),
+                device: Net::new(GATEWAY, None).unwrap(),
                 rx,
                 tx,
                 queues,
             }
         }
 
+        fn service(&mut self) -> Result<bool, QueueError> {
+            let (interrupt, _) = self.device.service(&mut self.queues, &self.ram)?;
+            Ok(interrupt)
+        }
+
         fn offer(&mut self, len: u32) -> Result<bool, QueueError> {
             self.rx.add(&self.ram, &[], &[(RX_BUFFER, len)]);
-            self.device.notify(0, &mut self.queues, &self.ram)
+            self.service()
         }
 
         /// Manda `len` bytes, cabecera incluida, y gasta el hueco.
         fn send(&mut self, len: u32) -> Result<bool, QueueError> {
             self.tx.add(&self.ram, &[(TX_BUFFER, len)], &[]);
-            let result = self.device.notify(1, &mut self.queues, &self.ram);
+            let result = self.service();
             assert_eq!(self.tx.take_used(&self.ram), result.is_ok().then_some(0));
             result
         }
@@ -240,13 +325,12 @@ mod tests {
             let mut guest = Guest::new();
             guest.ram.write(TX_BUFFER, &contents).unwrap();
             for (sends, address, len) in steps {
-                let result = if sends {
+                if sends {
                     guest.tx.add(&guest.ram, &[(address, len)], &[]);
-                    guest.device.notify(1, &mut guest.queues, &guest.ram)
                 } else {
                     guest.rx.add(&guest.ram, &[], &[(address, len)]);
-                    guest.device.notify(0, &mut guest.queues, &guest.ram)
-                };
+                }
+                let result = guest.service();
                 // Un error para la máquina.
                 if result.is_err() { break }
                 prop_assert!(guest.device.waiting.len() <= MAX_WAITING);

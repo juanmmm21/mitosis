@@ -1,13 +1,12 @@
 use crate::ram::GuestRam;
 use crate::virtio::{Queue, QueueError, VirtioDevice};
-use crate::waker::Waker;
+use crate::waker::{Interest, Outward, Source, Waker};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::ops::Bound;
-use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -311,25 +310,10 @@ impl Connection {
     }
 }
 
-/// Qué tiene que pasar fuera para que [`Vsock::service`] vuelva a tener trabajo.
-#[derive(Debug, Default)]
-pub struct Interest {
-    unfinished: bool,
-    sources: Vec<(Arc<UnixStream>, PollFlags)>,
-}
-
-impl Interest {
-    pub fn wait(&self, waker: &Waker) -> io::Result<()> {
-        let sources = self.sources.iter();
-        let sources = sources.map(|(stream, events)| (stream.as_fd(), *events));
-        waker.wait(sources, self.unfinished)
-    }
-}
-
 /// virtio-vsock con el otro extremo en sockets Unix (ADR 0003).
 ///
-/// Solo se conecta de fuera adentro, y siempre al agente. El trabajo lo hace quien llame a
-/// [`Vsock::service`] desde su propio hilo; la vCPU solo le avisa.
+/// Solo se conecta de fuera adentro, y siempre al agente. El trabajo se hace
+/// en su propio hilo ([`Outward`]).
 #[derive(Debug)]
 pub struct Vsock {
     ports: VsockPorts,
@@ -456,40 +440,6 @@ impl Vsock {
             warning: state.warning,
             ..self
         })
-    }
-
-    #[must_use]
-    pub fn waker(&self) -> Waker {
-        self.waker.clone()
-    }
-
-    /// Mueve todo lo que se pueda mover sin esperar.
-    pub fn service(
-        &mut self,
-        queues: &mut [Queue],
-        ram: &dyn GuestRam,
-    ) -> Result<(bool, Interest), QueueError> {
-        let [rx, tx, events] = queues else {
-            return Err(QueueError::Request("vsock has exactly three queues"));
-        };
-        let mut interrupt = self.warning.advance(events, ram)?;
-        self.accept();
-        interrupt |= self.receive(tx, ram)?;
-        for connection in self.connections.values_mut() {
-            connection.flush();
-            connection.failed |= connection.is_stalled() && connection.host_hung_up();
-        }
-        self.sweep();
-        let (sent, more) = self.send(rx, ram)?;
-        interrupt |= sent;
-
-        let unfinished = more
-            || self
-                .connections
-                .values()
-                .any(|connection| connection.failed)
-            || (self.resets.len() < MAX_RESETS && tx.pending(ram)? > 0);
-        Ok((interrupt, self.interest(unfinished, rx.pending(ram)? > 0)))
     }
 
     /// Mientras no, las conexiones esperan fuera.
@@ -644,7 +594,7 @@ impl Vsock {
     }
 
     fn interest(&self, unfinished: bool, guest_can_receive: bool) -> Interest {
-        let mut sources = Vec::new();
+        let mut interest = Interest::now(unfinished);
         for connection in self.connections.values() {
             let mut events = PollFlags::empty();
             if connection.wants_host_data() && connection.credit() > 0 && guest_can_receive {
@@ -656,13 +606,47 @@ impl Vsock {
             // `poll` avisa siempre de que han colgado: incluir una conexión sin nada pendiente la
             // haría girar en vacío.
             if !events.is_empty() || connection.is_stalled() {
-                sources.push((Arc::clone(&connection.stream), events));
+                let stream: Source = Arc::clone(&connection.stream) as Source;
+                interest.watch(stream, events);
             }
         }
-        Interest {
-            unfinished,
-            sources,
+        interest
+    }
+}
+
+impl Outward for Vsock {
+    const NAME: &str = "vsock";
+
+    fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
+    fn service(
+        &mut self,
+        queues: &mut [Queue],
+        ram: &dyn GuestRam,
+    ) -> Result<(bool, Interest), QueueError> {
+        let [rx, tx, events] = queues else {
+            return Err(QueueError::Request("vsock has exactly three queues"));
+        };
+        let mut interrupt = self.warning.advance(events, ram)?;
+        self.accept();
+        interrupt |= self.receive(tx, ram)?;
+        for connection in self.connections.values_mut() {
+            connection.flush();
+            connection.failed |= connection.is_stalled() && connection.host_hung_up();
         }
+        self.sweep();
+        let (sent, more) = self.send(rx, ram)?;
+        interrupt |= sent;
+
+        let unfinished = more
+            || self
+                .connections
+                .values()
+                .any(|connection| connection.failed)
+            || (self.resets.len() < MAX_RESETS && tx.pending(ram)? > 0);
+        Ok((interrupt, self.interest(unfinished, rx.pending(ram)? > 0)))
     }
 }
 
@@ -979,7 +963,7 @@ mod tests {
         let (host, _) = guest.connected();
         drop(host);
         assert_eq!(guest.receive_ops(), [OP_SHUTDOWN]);
-        assert!(guest.interest.sources.is_empty() && !guest.interest.unfinished);
+        assert!(guest.interest.is_idle());
     }
 
     #[test]
@@ -996,7 +980,7 @@ mod tests {
 
         let _new = guest.connector.connect().unwrap();
         assert!(guest.receive().is_empty(), "the guest would cut it off");
-        assert!(guest.interest.sources.is_empty() && !guest.interest.unfinished);
+        assert!(guest.interest.is_idle());
         assert!(guest.read_event());
         let packets = guest.receive();
         assert_eq!(packets[0].0.op, OP_REQUEST);

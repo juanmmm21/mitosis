@@ -12,9 +12,9 @@ mod vsock;
 mod waker;
 
 pub use block::Block;
-pub use net::Net;
+pub use net::{Call, Line, Net, NetState, Switchboard};
 pub use overlay::{BLOCK_SIZE, BlankLayer, Image, ImageState, Overlay};
 pub use ram::{BadAddress, GuestRam};
 pub use serial::{Serial, SerialState};
-pub use vsock::{Connector, Interest, Vsock, VsockPorts, VsockState};
-pub use waker::Waker;
+pub use vsock::{Connector, Vsock, VsockPorts, VsockState};
+pub use waker::{Interest, Outward, Waker};
