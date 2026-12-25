@@ -214,6 +214,25 @@ dirección y otro nombre se rechazan.
 **Sin cubrir**: el estado de la CPU, que comprueba KVM, y los plazos de TCP, que dependen del reloj y ya tienen su
 prueba.
 
+## El proyecto, dentro de una plantilla
+
+`Project` copia un repositorio en una máquina recién arrancada, ejecuta la orden que lo prepara y la congela.
+
+- **Entran los ficheros de un commit, no la carpeta.** Lo que no está en git, como un `.env`, se queda fuera sin que
+  nadie tenga que acordarse. Lo que esté cambiado y sin confirmar tampoco entra.
+- **Sin historia.** Puede guardar claves ya borradas, y en una prueba con un fallo antiguo llevaría dentro el arreglo.
+- **Viaja como un paquete de git**, por la entrada de una orden. `git archive` se deja lo marcado con `export-ignore`,
+  que a menudo son las pruebas. En el repositorio de fuera no se escribe nada. La imagen tiene que traer git.
+- **Dentro queda un repositorio propio** en `/work`. Lo que la preparación cambie y git no ignore va en un segundo
+  commit, que es del que parten todos: si no, saldría en el parche de cada uno.
+- **La red es solo para preparar.** El permiso es de quien arranca la máquina, así que los clones nacen cerrados.
+- **Se vacía lo pendiente de escribir antes de congelar**: si no, cada clon lo escribiría en su capa.
+- **La caché de disco se conserva.** La plantilla pesa igual sin ella, y los clones la comparten. Vaciándola, cada uno
+  lee de nuevo el compilador y las bibliotecas en memoria propia: 990 MiB en vez de 270, y 3,2 s en vez de 2,0.
+- **Los submódulos no se copian**, y un proyecto que los tenga se rechaza antes de arrancar nada.
+
+La preparación es una orden de quien usa mitosis, no de un agente: se fía de ella, aunque corra en la jaula.
+
 ## Elegir ganador
 
 1. Se prepara una plantilla con el repo, las dependencias y la compilación en caliente.

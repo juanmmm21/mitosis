@@ -62,10 +62,21 @@ ellos, intercaladas:
 - **Arrancar, congelar, tirar un clon y la memoria de cada uno**: sin diferencia que se distinga del ruido.
 - **`mitosis run -- true`**, que crea una familia para una sola máquina: 73 ms sin topes y 92 con ellos.
 
+**Clones que compilan**, con `scripts/bench-project.sh`: este repositorio, 1,5 GiB de RAM y una vCPU por máquina,
+Rust 1.95. Una tanda de cada; la memoria es el pico propio del clon, sin caché de disco.
+
+- **Cambiar `mt-devices` y pasar sus pruebas**, dos clones a la vez: 2,0 s y unos 270 MiB cada uno, más 101 MiB de
+  disco. Preparar la plantilla, 41 s; ocupa 1,2 GiB.
+- **Cambiar `mt-kvm`, que obliga a recompilar casi todo el workspace**, un clon: 4,6 s, 1.055 MiB y 597 de disco.
+  Preparar, 99 s; la plantilla ocupa 1,5 GiB.
+
+Lo que decide cuánto gasta es cuánto se recompila. Un clon nunca necesita más que la RAM de su máquina y algo de
+proceso, así que ese es el valor seguro de `room`.
+
 ## Consecuencias
 
-- `room` hay que elegirlo. Lo que gasta un clon que compila de verdad está sin medir; quien se quede corto
-  verá morir clones, y quien se pase tendrá menos a la vez.
+- `room` hay que elegirlo para cada proyecto: quien se quede corto verá morir clones, y quien se pase tendrá menos
+  a la vez.
 - `mitosis boot` no tiene supervisor y va sin topes.
 - Las capas de disco van a ficheros. En una carpeta que solo es memoria (`tmpfs`) cuentan como memoria del
   clon.
