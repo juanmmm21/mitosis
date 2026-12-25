@@ -90,7 +90,7 @@ orden contestada, de 5,3 a 5,6 ms; arrancar, de 37,9 y 38,1 a 38,7 y 38,4.
   se lo pide por una línea propia, aparte de la de control: número de llamada, dirección y puerto. Lo que
   llega por ella no es de fiar, y quien decide es el supervisor (`Outside`), que puede hasta cambiar el destino.
 - **Sin `Outside` no hay línea**: una máquina cerrada no tiene ni a quién pedírselo. El permiso es de quien la
-  pone en marcha y no viaja con la plantilla. Hasta que haya lista de dominios, solo lo usan las pruebas.
+  pone en marcha y no viaja con la plantilla. La decisión de verdad es la lista de dominios, más abajo.
 - **Al invitado se le confirma la llamada cuando fuera ya hay conexión.** Si no la hay, recibe un corte.
 - **Nada opcional de TCP**, ni escalado de ventana ni control de congestión: entre los dos hay memoria. Sí se
   repite lo que no confirma, porque Linux tira lo que le llega cuando anda justo de sitio.
@@ -131,6 +131,33 @@ y dos después, intercaladas).
 
 Comprobado con internet de verdad en Debian y en Alpine, en una máquina y en un clon suyo: nombres que existen, que
 no existen y sin IPv4, y descargas desde los dos.
+
+## La lista de dominios
+
+- **Se abre un nombre exacto en un puerto** (`mitosis run --allow crates.io:443`). Sin comodines: con uno, cualquier
+  nombre inventado llegaría a los servidores del dueño, y sería una vía para sacar datos. Tampoco direcciones.
+- **La máquina pide una dirección, no un nombre**, así que se recuerda cuáles salieron de cada nombre permitido: las
+  256 últimas. Se abre si salió de un nombre que tiene ese puerto. El recuerdo es de la lista y no de la máquina:
+  un clon puede despertar con la dirección ya sabida. Si lo pone en marcha otra lista, tiene que preguntar de nuevo.
+- **Nunca se llega a lo que no es Internet**, aunque un nombre permitido lleve ahí: loopback, redes privadas,
+  100.64.0.0/10, enlace local, multidifusión y lo demás que IANA reserva. Se mira al contestar el nombre y otra vez
+  al conectar.
+- **Ni a este equipo**, que puede tener una dirección pública. Se le pregunta al kernel en cada conexión, intentando
+  usarla como origen; si no queda claro, se da por propia.
+- **Lo bloqueado se calla.** De un nombre que lleva a sitios de los dos tipos se cuentan los públicos; si no queda
+  ninguno, no existe. Lo contrario sería describir la red de casa.
+
+**Lo que la lista no impide:**
+
+- **Llegar a otro sitio que comparta dirección con uno permitido**, como pasa en las CDN. Mirar el nombre que va en
+  TLS solo lo cerraría en parte, porque la CDN atiende a lo que se pide ya cifrado, y obligaría al supervisor, que no
+  está encerrado, a leer lo que manda el invitado. No se hace.
+- **Sacar datos por un sitio permitido** que acepte subidas. Permitir un dominio es fiarse de él.
+- **El router por su dirección pública**, si él devuelve hacia dentro esas conexiones, y las redes locales que usen
+  direcciones públicas. Haría falta que un nombre permitido llevase ahí.
+
+Comprobado con internet de verdad: con `github.com:443` permitido, `git ls-remote` funciona; `github.com:22`, otra
+dirección y otro nombre se rechazan.
 
 ## Elegir ganador
 
