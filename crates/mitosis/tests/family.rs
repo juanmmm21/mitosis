@@ -8,7 +8,7 @@ use common::{boot_with, limited, shell};
 use mitosis::{Error, Limits, Place, Running, Supervisor};
 use mt_protocol::{Client, Command};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -106,6 +106,26 @@ fn a_machine_that_uses_up_the_memory_dies_alone_and_says_why() {
     assert!(kill.unwrap().success());
     let end = killed.wait_for_end(Some(Duration::from_secs(10)));
     assert!(matches!(end, Error::Vanished | Error::Control(_)), "{end}");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, systemd, a kernel, the agent and a base image"]
+fn writing_a_lot_to_disk_with_the_memory_full_kills_nobody() {
+    let limits = Limits {
+        memory: 640 * MIB,
+        room: 128 * MIB,
+        cpus: 4,
+    };
+    // En `/tmp`, que puede estar en memoria, la capa contaría como memoria de la máquina.
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_mitosis"));
+    let family = Supervisor::with_program(program, "/var/tmp".into(), Some(limits)).unwrap();
+    // Linux llena de caché toda su RAM, y lo que aún no ha llegado al disco de fuera se le cobra a la máquina.
+    let write = "for i in 1 2 3; do head -c 256M /dev/zero > /big; sync; done";
+    let original = boot_with(&family);
+    shell(&original, write);
+    let clone = family.clone_of(&original.freeze().unwrap()).unwrap();
+    shell(&clone, write);
+    assert_eq!(number(&family, "memory.events", "oom_kill"), 0);
 }
 
 #[test]

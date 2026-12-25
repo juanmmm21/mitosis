@@ -1,5 +1,6 @@
 //! Topes de memoria y CPU para un supervisor y todas sus máquinas (ADR 0004).
 
+use mt_vm::MAX_UNSAVED;
 use rustix::param::page_size;
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
@@ -102,11 +103,12 @@ impl Need {
     }
 }
 
-/// `memory` más lo que gasta el proceso de una máquina de `size` bytes. Las tablas de páginas son dos, la
-/// suya y la de KVM, a 8 bytes por cada 4 KiB; se cuenta el doble.
+/// `memory` más lo que gasta el proceso de una máquina de `size` bytes y lo que tenga a medio escribir en su
+/// disco. Las tablas de páginas son dos, la suya y la de KVM, a 8 bytes por cada 4 KiB; se cuenta el doble.
 fn with_process(memory: u64, size: u64) -> u64 {
     memory
         .saturating_add(PROCESS_SIZE)
+        .saturating_add(MAX_UNSAVED)
         .saturating_add(size / 128)
 }
 
@@ -565,7 +567,7 @@ mod tests {
     }
 
     /// Lo que cuesta el proceso de una máquina de 64 MiB.
-    const PROCESS: u64 = PROCESS_SIZE + MIB / 2;
+    const PROCESS: u64 = PROCESS_SIZE + MAX_UNSAVED + MIB / 2;
 
     #[test]
     fn a_template_grows_once_for_all_its_clones() {

@@ -178,6 +178,7 @@ fn rules() -> Vec<(libc::c_long, Rule)> {
         libc::SYS_shutdown,
         libc::SYS_close,
         libc::SYS_fstat,
+        libc::SYS_fdatasync,
         libc::SYS_lseek,
         libc::SYS_ftruncate,
         libc::SYS_memfd_create,

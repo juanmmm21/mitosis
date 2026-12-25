@@ -11,6 +11,11 @@ use std::sync::Arc;
 
 /// Unidad de copia de la capa.
 pub const BLOCK_SIZE: u64 = 4096;
+/// Lo más que se escribe en la capa sin esperar a que llegue al disco.
+///
+/// Mientras no llega es memoria que el kernel cobra a la máquina y no puede quitarle: sin este tope crecía hasta
+/// llenar el del cgroup, y moría por memoria una máquina que solo escribía deprisa (ADR 0004).
+pub const MAX_UNSAVED: u64 = 8 << 20;
 /// Las que se aceptan de otro proceso. Cada una trae su fichero, y en un mensaje no caben más.
 const MAX_LAYERS: usize = 253;
 
@@ -44,6 +49,8 @@ impl ImageState {
 pub struct Overlay {
     image: Image,
     layer: Layer,
+    /// Bytes escritos en la capa desde la última vez que se esperó al disco.
+    unsaved: u64,
     /// El fichero de la capa sin permiso para escribirlo, para cuando se cierre.
     read_only: File,
 }
@@ -173,6 +180,7 @@ impl Overlay {
                 file: writable,
                 written: vec![0; words],
             },
+            unsaved: 0,
             read_only,
         })
     }
@@ -183,6 +191,7 @@ impl Overlay {
             mut image,
             layer,
             read_only,
+            ..
         } = self;
         if !layer.is_empty() {
             image.layers.push(Arc::new(Layer {
@@ -235,8 +244,16 @@ impl Overlay {
             }
         }
         self.layer.file.write_all_at(data, offset)?;
-        for block in range.start / BLOCK_SIZE..range.end.div_ceil(BLOCK_SIZE) {
+        let blocks = range.start / BLOCK_SIZE..range.end.div_ceil(BLOCK_SIZE);
+        // Aunque se escriba un byte, lo que queda pendiente es el bloque.
+        let touched = (blocks.end - blocks.start) * BLOCK_SIZE;
+        for block in blocks {
             self.layer.mark(block);
+        }
+        self.unsaved = self.unsaved.saturating_add(touched);
+        if self.unsaved >= MAX_UNSAVED {
+            self.layer.file.sync_data()?;
+            self.unsaved = 0;
         }
         Ok(())
     }
