@@ -251,9 +251,14 @@ mod tests {
 
     #[test]
     fn it_gets_its_input_and_nothing_else() {
-        let script = "output=$(readlink /proc/$$/fd/1)
+        // Las señales se miran antes de lanzar nada: al esperar a un hijo, dash las bloquea un instante, y
+        // después las deja todas libres, vinieran como vinieran.
+        let script = "while read -r name mask; do
+                test $name = SigBlk: && signals=$mask
+            done < /proc/$$/status
+            output=$(readlink /proc/$$/fd/1)
             { pwd; tr '\\0' '\\n' < /proc/$$/environ
-            grep SigBlk /proc/$$/status; echo $output; } >&0; exit 7";
+            echo signals $signals; echo $output; } >&0; exit 7";
         let (mut child, mut ours) = shell(script);
         assert_eq!(child.wait().unwrap().code(), Some(7));
         assert_eq!(child.wait().unwrap().code(), Some(7));
@@ -262,7 +267,7 @@ mod tests {
         ours.read_to_string(&mut text).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "/", "{text}");
-        assert!(lines.contains(&"SigBlk:\t0000000000000000"), "{text}");
+        assert!(lines.contains(&"signals 0000000000000000"), "{text}");
         assert!(lines.contains(&"/dev/null"), "{text}");
         assert!(!text.contains("PATH="), "{text}");
     }
