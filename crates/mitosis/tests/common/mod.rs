@@ -6,10 +6,12 @@
 use mitosis::{Boot, Limits, Lookup, Name, Outside, Running, Supervisor};
 use mt_protocol::{Client, Command, ExitStatus, Output};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
+use std::process::{self, Child, Stdio};
 use std::sync::{Arc, LazyLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LAST_WORDS: Duration = Duration::from_secs(2);
 
@@ -116,4 +118,61 @@ pub fn server(serve: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
         }
     });
     address
+}
+
+/// Lo que dura como mucho una máquina de las pruebas del programa entero.
+pub const LIMIT: &str = "--timeout=20";
+
+pub fn mitosis(arguments: &[&str]) -> process::Command {
+    let mut command = process::Command::new(env!("CARGO_BIN_EXE_mitosis"));
+    command.args(arguments).stdin(Stdio::null());
+    command
+}
+
+pub fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap()
+}
+
+/// Máquina con nombre que se para al soltarla.
+pub struct Named {
+    process: Child,
+    pub runtime: tempfile::TempDir,
+}
+
+impl Named {
+    pub fn start(name: &str) -> Self {
+        let runtime = tempfile::tempdir().unwrap();
+        // Los nombres van aparte, pero el systemd que pone los topes es el de siempre.
+        let real = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+        for entry in ["systemd", "bus"] {
+            symlink(real.join(entry), runtime.path().join(entry)).unwrap();
+        }
+        let process = mitosis(&["run", LIMIT, "--name", name])
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .spawn()
+            .unwrap();
+        let machine = Self { process, runtime };
+        let socket = machine.runtime.path().join(format!("mitosis/{name}.sock"));
+        let start = Instant::now();
+        while !socket.exists() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no socket");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        machine
+    }
+
+    pub fn exec(&self, name: &str, program: &[&str]) -> process::Command {
+        let mut command = mitosis(&["exec", name, "--"]);
+        command
+            .args(program)
+            .env("XDG_RUNTIME_DIR", self.runtime.path());
+        command
+    }
+}
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
 }

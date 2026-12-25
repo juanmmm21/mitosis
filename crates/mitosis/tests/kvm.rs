@@ -2,71 +2,16 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
+use common::{LIMIT, Named, mitosis, text};
 use std::io::Write;
-use std::os::unix::fs::symlink;
-use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Output, Stdio};
 use std::time::{Duration, Instant};
-
-const LIMIT: &str = "--timeout=20";
-
-fn mitosis(arguments: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_mitosis"));
-    command.args(arguments).stdin(Stdio::null());
-    command
-}
 
 fn run_script(script: &str) -> Output {
     let output = mitosis(&["run", LIMIT, "--", "sh", "-c", script]).output();
     output.unwrap()
-}
-
-fn text(bytes: &[u8]) -> &str {
-    std::str::from_utf8(bytes).unwrap()
-}
-
-/// Máquina con nombre que se para al soltarla.
-struct Named {
-    process: Child,
-    runtime: tempfile::TempDir,
-}
-
-impl Named {
-    fn start(name: &str) -> Self {
-        let runtime = tempfile::tempdir().unwrap();
-        // Los nombres van aparte, pero el systemd que pone los topes es el de siempre.
-        let real = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
-        for entry in ["systemd", "bus"] {
-            symlink(real.join(entry), runtime.path().join(entry)).unwrap();
-        }
-        let process = mitosis(&["run", LIMIT, "--name", name])
-            .env("XDG_RUNTIME_DIR", runtime.path())
-            .spawn()
-            .unwrap();
-        let machine = Self { process, runtime };
-        let socket = machine.runtime.path().join(format!("mitosis/{name}.sock"));
-        let start = Instant::now();
-        while !socket.exists() {
-            assert!(start.elapsed() < Duration::from_secs(10), "no socket");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        machine
-    }
-
-    fn exec(&self, name: &str, program: &[&str]) -> Command {
-        let mut command = mitosis(&["exec", name, "--"]);
-        command
-            .args(program)
-            .env("XDG_RUNTIME_DIR", self.runtime.path());
-        command
-    }
-}
-
-impl Drop for Named {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-    }
 }
 
 #[test]
