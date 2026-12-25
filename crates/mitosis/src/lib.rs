@@ -1,5 +1,6 @@
 //! Supervisor: guarda las plantillas y tiene cada máquina en su propio proceso (ADR 0002).
 
+mod agent;
 mod allow;
 mod console;
 mod control;
@@ -11,6 +12,7 @@ mod supervisor;
 mod tools;
 mod worker;
 
+pub use agent::{Agent, AgentError};
 pub use allow::{AllowList, Destination, DestinationError};
 pub use console::Console;
 pub use control::ControlError;

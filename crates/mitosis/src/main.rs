@@ -2,7 +2,7 @@ mod names;
 mod run;
 
 use clap::{Args, Parser, Subcommand};
-use mitosis::Destination;
+use mitosis::{Agent, Destination, Toolbox};
 use mt_vm::{Config, Host, Initramfs, Machine, Outcome};
 use names::{NameError, Names};
 use run::{Program, execute};
@@ -68,6 +68,32 @@ enum Command {
         #[command(flatten)]
         program: ProgramArgs,
     },
+    /// Let Claude Code work inside a machine started with `mitosis run --name`
+    ///
+    /// Its only tools are the ones of `mitosis mcp`. If it announces anything else, it is stopped.
+    Agent {
+        name: String,
+        /// What it has to do
+        task: String,
+        #[command(flatten)]
+        place: PlaceArgs,
+        /// Model, as Claude Code calls it
+        #[arg(long)]
+        model: Option<String>,
+        /// Stop the agent after this many seconds
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Claude Code executable
+        #[arg(long, default_value = "claude")]
+        claude: PathBuf,
+    },
+    /// Serve the tools of a named machine to an agent, over MCP on standard input and output
+    #[command(name = mitosis::MCP_COMMAND)]
+    Mcp {
+        name: String,
+        #[command(flatten)]
+        place: PlaceArgs,
+    },
     /// Serve one machine to the supervisor that started this process
     #[command(hide = true, name = mitosis::MACHINE_COMMAND)]
     Machine,
@@ -90,6 +116,21 @@ struct MachineArgs {
     /// Show the guest's console, including the kernel's boot messages
     #[arg(long)]
     verbose: bool,
+}
+
+#[derive(Debug, Args)]
+struct PlaceArgs {
+    /// Folder of the machine where the agent works
+    #[arg(long, short = 'C', value_name = "PATH", default_value = "/root", value_parser = absolute)]
+    directory: String,
+}
+
+fn absolute(path: &str) -> Result<String, &'static str> {
+    if path.starts_with('/') {
+        Ok(path.to_owned())
+    } else {
+        Err("it must be an absolute path")
+    }
 }
 
 #[derive(Debug, Args)]
@@ -137,6 +178,12 @@ enum Error {
     TimedOut(u64),
     #[error("talking to the supervisor: {0}")]
     Supervisor(#[from] mitosis::ControlError),
+    #[error(transparent)]
+    Agent(#[from] mitosis::AgentError),
+    #[error("serving the tools of the machine: {0}")]
+    Tools(#[source] io::Error),
+    #[error("finding this program: {0}")]
+    Itself(#[source] io::Error),
     #[error("no program to run")]
     NoProgram,
 }
@@ -162,6 +209,15 @@ fn main() -> ExitCode {
             program.program(),
         ),
         Command::Exec { name, program } => exec(&name, program),
+        Command::Agent {
+            name,
+            task,
+            place,
+            model,
+            timeout,
+            claude,
+        } => agent(&name, &task, &place, model.as_deref(), timeout, &claude),
+        Command::Mcp { name, place } => mcp(name, &place),
         Command::Machine => machine(),
     };
     match result {
@@ -224,6 +280,35 @@ fn boot(args: &MachineArgs) -> Result<u8, Error> {
 fn exec(name: &str, program: ProgramArgs) -> Result<u8, Error> {
     let program = program.program().ok_or(Error::NoProgram)?;
     execute(Names::of_user()?.connect(name)?, program)
+}
+
+fn agent(
+    name: &str,
+    task: &str,
+    place: &PlaceArgs,
+    model: Option<&str>,
+    timeout: Option<u64>,
+    claude: &Path,
+) -> Result<u8, Error> {
+    // Antes de gastar nada: sin máquina, el agente no tendría qué hacer.
+    drop(Names::of_user()?.connect(name)?);
+    let agent = Agent {
+        program: claude,
+        mitosis: &std::env::current_exe().map_err(Error::Itself)?,
+        machine: name,
+        directory: &place.directory,
+        model,
+    };
+    println!("{}", agent.work(task, timeout.map(Duration::from_secs))?);
+    Ok(0)
+}
+
+fn mcp(name: String, place: &PlaceArgs) -> Result<u8, Error> {
+    let names = Names::of_user()?;
+    let connect = move || names.connect(&name).map_err(|error| error.to_string());
+    let toolbox = Toolbox::new(connect, &place.directory);
+    mitosis::serve_tools(io::stdin().lock(), io::stdout(), &toolbox).map_err(Error::Tools)?;
+    Ok(0)
 }
 
 /// El supervisor deja su socket en la entrada estándar: así llega sin tocar los demás descriptores.
