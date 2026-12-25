@@ -101,6 +101,11 @@ impl Outside for OnlyThis {
 
 /// Un servidor que atiende cada conexión con `serve`, y máquinas que solo llegan a él.
 pub fn reaching(serve: impl Fn(TcpStream) + Send + Sync + 'static) -> Supervisor {
+    let address = server(serve);
+    supervisor().clone().reaching(Arc::new(OnlyThis(address)))
+}
+
+pub fn server(serve: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let serve = Arc::new(serve);
@@ -110,5 +115,5 @@ pub fn reaching(serve: impl Fn(TcpStream) + Send + Sync + 'static) -> Supervisor
             thread::spawn(move || serve(stream.unwrap()));
         }
     });
-    supervisor().clone().reaching(Arc::new(OnlyThis(address)))
+    address
 }

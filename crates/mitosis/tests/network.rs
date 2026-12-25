@@ -5,11 +5,11 @@
 
 mod common;
 
-use common::{boot, boot_with, reaching, shell, supervisor};
-use mitosis::Running;
+use common::{boot, boot_with, reaching, server, shell, supervisor};
+use mitosis::{AllowList, Lookup, Name, Outside, Running, Supervisor};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
-use std::sync::mpsc;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -317,4 +317,144 @@ fn a_name_asked_before_freezing_is_answered_after() {
         assert_eq!(said, "203.0.113.7\ndone\n");
         assert!(start.elapsed() < BEFORE_REPEATING, "it had to ask again");
     }
+}
+
+/// Una dirección pública cualquiera. No se llega a ella: [`Detour`] la cambia por un servidor de la prueba.
+const PUBLIC: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+
+/// La lista de verdad con un Internet inventado. Lo que ella deje pasar por error sí sale de verdad.
+#[derive(Debug)]
+struct Detour {
+    list: AllowList,
+    server: SocketAddr,
+}
+
+impl Outside for Detour {
+    fn route(&self, address: SocketAddrV4) -> Option<SocketAddr> {
+        let route = self.list.route(address)?;
+        Some(if route.ip() == PUBLIC {
+            self.server
+        } else {
+            route
+        })
+    }
+
+    fn resolve(&self, name: &Name) -> Lookup {
+        self.list.resolve(name)
+    }
+}
+
+/// Todo a lo que no se debe llegar, con las direcciones de este equipo que haya.
+fn forbidden() -> Vec<Ipv4Addr> {
+    let mut addresses = vec![
+        Ipv4Addr::new(127, 0, 0, 2),
+        Ipv4Addr::new(192, 168, 1, 1),
+        Ipv4Addr::new(100, 64, 0, 1),
+        Ipv4Addr::new(169, 254, 169, 254),
+        Ipv4Addr::UNSPECIFIED,
+    ];
+    // Conectar un socket UDP no manda nada: solo dice con qué dirección se saldría hacia cada sitio.
+    for target in [PUBLIC, Ipv4Addr::new(100, 100, 100, 100)] {
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        if socket.connect((target, 9)).is_ok()
+            && let IpAddr::V4(address) = socket.local_addr().unwrap().ip()
+        {
+            addresses.push(address);
+        }
+    }
+    addresses
+}
+
+fn invented_internet(name: &Name) -> Lookup {
+    match name.as_str() {
+        "site.example" => Lookup::Addresses(vec![PUBLIC]),
+        "mixed.example" => Lookup::Addresses([forbidden(), vec![PUBLIC]].concat()),
+        // Uno a uno: en una respuesta caben ocho.
+        name => {
+            let place = name.strip_prefix("inside").unwrap();
+            let place: usize = place.strip_suffix(".example").unwrap().parse().unwrap();
+            Lookup::Addresses(vec![forbidden()[place]])
+        }
+    }
+}
+
+fn listed(destinations: &[String], server: SocketAddr) -> Supervisor {
+    let destinations = destinations.iter().map(|text| text.parse().unwrap());
+    let list = AllowList::with_lookup(destinations, invented_internet);
+    supervisor()
+        .clone()
+        .reaching(Arc::new(Detour { list, server }))
+}
+
+/// Si se llega a `host`, lo que contesta a un saludo.
+fn greet(machine: &Running, host: &str, port: u16) -> String {
+    let call = format!(
+        "timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port} && echo hello >&3 && read -r line <&3 && echo $line' 2>&1
+         echo \"code $?\""
+    );
+    shell(machine, &call)
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn an_allowed_domain_opens_nothing_else() {
+    // En todas las direcciones de este equipo: si algo se escapara, aquí se vería.
+    let trap = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    trap.set_nonblocking(true).unwrap();
+    let port = trap.local_addr().unwrap().port();
+    let forbidden = forbidden();
+    // Los nombres están permitidos, y en el puerto de la trampa: solo los para a dónde llevan.
+    let mut destinations = vec!["site.example:80".to_owned()];
+    destinations.push(format!("mixed.example:{port}"));
+    for place in 0..forbidden.len() {
+        destinations.push(format!("inside{place}.example:{port}"));
+    }
+    let server = server(echo);
+    let supervisor = listed(&destinations, server);
+
+    let check = |machine: &Running| {
+        assert_eq!(look_up(machine, "site.example"), "1.1.1.1");
+        assert_eq!(
+            greet(machine, "site.example", 80),
+            "hello\ncode 0\n",
+            "the allowed one"
+        );
+        // Ni el puerto de otro nombre ni otra dirección.
+        assert!(greet(machine, "site.example", 81).contains("Connection refused"));
+        assert!(greet(machine, "8.8.8.8", 80).contains("Connection refused"));
+        assert_eq!(
+            look_up(machine, "www.site.example"),
+            "Name or service not known"
+        );
+        // De lo que hay detrás solo se cuenta lo público.
+        assert_eq!(look_up(machine, "mixed.example"), "1.1.1.1");
+        for (place, address) in forbidden.iter().enumerate() {
+            let name = format!("inside{place}.example");
+            assert_eq!(look_up(machine, &name), "Name or service not known");
+            // Quien ya sepa la dirección tampoco llega.
+            let said = greet(machine, &address.to_string(), port);
+            assert!(
+                said.contains("Connection refused") && said.ends_with("code 1\n"),
+                "{address}: {said}"
+            );
+        }
+    };
+    let original = boot_with(&supervisor);
+    check(&original);
+    let template = original.freeze().unwrap();
+    let clones = [(); 2].map(|()| supervisor.clone_of(&template).unwrap());
+    thread::scope(|scope| {
+        for clone in &clones {
+            scope.spawn(|| check(clone));
+        }
+    });
+
+    // Con otra lista no vale lo que se supiera de antes: manda la de quien pone en marcha el clon.
+    let other = listed(&["mixed.example:80".to_owned()], server);
+    let clone = other.clone_of(&template).unwrap();
+    assert!(greet(&clone, "1.1.1.1", 80).contains("Connection refused"));
+    assert_eq!(look_up(&clone, "site.example"), "Name or service not known");
+    assert_eq!(greet(&clone, "mixed.example", 80), "hello\ncode 0\n");
+
+    assert_eq!(trap.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
