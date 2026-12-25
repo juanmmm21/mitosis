@@ -8,9 +8,12 @@ use rustix::net::netlink::SocketAddrNetlink;
 use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketType, recv, sendto, socket};
 use std::fs;
 use std::io;
+use std::path::Path;
 
 const LOOPBACK_INDEX: u32 = 1;
 const CARD_INDEX_FILE: &str = "/sys/class/net/eth0/ifindex";
+
+const NAME_SERVERS: &str = "/etc/resolv.conf";
 
 const HEADER_SIZE: usize = 16;
 const KIND_ERROR: u16 = 2;
@@ -48,7 +51,21 @@ pub fn prepare() -> Result<(), SetupError> {
         .set_address(index)
         .and_then(|()| netlink.raise(index))
         .and_then(|()| netlink.set_gateway(index))
-        .context(|| "configuring the network card".to_owned())
+        .context(|| "configuring the network card".to_owned())?;
+    set_name_server(Path::new(NAME_SERVERS)).context(|| format!("writing {NAME_SERVERS}"))
+}
+
+/// Pregunta los nombres a la puerta de enlace, diga lo que diga la imagen: no hay nadie más. Si traía un
+/// enlace, se quita: lo normal es que apunte a algo que aquí no está en marcha.
+fn set_name_server(path: &Path) -> io::Result<()> {
+    let contents = format!("nameserver {GATEWAY_ADDRESS}\n");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if path.is_symlink() {
+        fs::remove_file(path)?;
+    }
+    fs::write(path, contents)
 }
 
 struct Netlink(OwnedFd);
@@ -137,6 +154,30 @@ fn outcome(reply: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whatever_the_image_brought_the_gateway_is_asked() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("etc/resolv.conf");
+        let elsewhere = folder.path().join("stub");
+        let check = || {
+            set_name_server(&path).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "nameserver 10.0.2.1\n");
+            assert!(!path.is_symlink());
+        };
+        check();
+        fs::write(
+            &path,
+            "nameserver 9.9.9.9\noptions timeout:30\nsearch lan\n",
+        )
+        .unwrap();
+        check();
+        fs::remove_file(&path).unwrap();
+        fs::write(&elsewhere, "kept").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        check();
+        assert_eq!(fs::read(&elsewhere).unwrap(), b"kept");
+    }
 
     #[test]
     fn the_answer_of_the_kernel_is_understood() {
