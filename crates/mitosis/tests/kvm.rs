@@ -235,3 +235,21 @@ fn a_machine_can_use_all_the_memory_it_was_given() {
         text(&output.stderr)
     );
 }
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn allowing_a_domain_keeps_the_rest_closed() {
+    let script = "bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>&1; getent ahosts example.com; echo $?";
+    // Reservado para no existir nunca: con Internet o sin él da igual.
+    let arguments = ["run", LIMIT, "--allow", "mitosis.invalid:443", "--"];
+    let output = mitosis(&[&arguments[..], &["sh", "-c", script]].concat()).output();
+    let output = output.unwrap();
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("Connection refused"), "{stdout}");
+    assert!(stdout.ends_with("\n2\n"), "{stdout}");
+
+    let wrong = mitosis(&["run", "--allow", "1.1.1.1:443", "--", "true"]).output();
+    let wrong = wrong.unwrap();
+    assert_eq!(wrong.status.code(), Some(2));
+    assert!(text(&wrong.stderr).contains("not a full domain name"));
+}

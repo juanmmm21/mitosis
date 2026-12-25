@@ -2,7 +2,7 @@ use crate::names::Names;
 use crate::{Error, MachineArgs};
 use mitosis::ControlError::TimedOut;
 use mitosis::Error::Control;
-use mitosis::{Boot, Limits, Running, Supervisor};
+use mitosis::{AllowList, Boot, Destination, Limits, Running, Supervisor};
 use mt_protocol::ClientError::{Closed, Protocol};
 use mt_protocol::{Client, ExitStatus, Output};
 use std::ffi::OsString;
@@ -39,6 +39,7 @@ pub fn run(
     disk: &Path,
     scratch: &Path,
     limited: bool,
+    allow: Vec<Destination>,
     name: Option<&str>,
     program: Option<Program>,
 ) -> Result<u8, Error> {
@@ -51,7 +52,11 @@ pub fn run(
         room: 0,
         cpus: CPUS,
     });
-    let machine = Supervisor::new(scratch.to_owned(), limits)?.boot(Boot {
+    let mut supervisor = Supervisor::new(scratch.to_owned(), limits)?;
+    if !allow.is_empty() {
+        supervisor = supervisor.reaching(Arc::new(AllowList::new(allow)));
+    }
+    let machine = supervisor.boot(Boot {
         kernel: &args.kernel,
         init: &args.init,
         disk,

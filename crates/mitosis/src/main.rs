@@ -2,6 +2,7 @@ mod names;
 mod run;
 
 use clap::{Args, Parser, Subcommand};
+use mitosis::Destination;
 use mt_vm::{Config, Host, Initramfs, Machine, Outcome};
 use names::{NameError, Names};
 use run::{Program, execute};
@@ -52,6 +53,12 @@ enum Command {
         /// Run without memory and CPU limits, for systems without a systemd user session
         #[arg(long)]
         no_limits: bool,
+        /// Let the machine connect to this domain and port, like crates.io:443; can be repeated
+        ///
+        /// Without it the network is closed. The exact name only, not its subdomains. Private networks
+        /// and this computer stay out of reach even if the name leads to them.
+        #[arg(long, value_name = "DOMAIN:PORT")]
+        allow: Vec<Destination>,
         #[command(flatten)]
         program: ProgramArgs,
     },
@@ -143,12 +150,14 @@ fn main() -> ExitCode {
             scratch,
             name,
             no_limits,
+            allow,
             program,
         } => run::run(
             &machine,
             &disk,
             &scratch,
             !no_limits,
+            allow,
             name.as_deref(),
             program.program(),
         ),
