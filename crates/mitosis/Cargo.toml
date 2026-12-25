@@ -31,5 +31,9 @@ harness = false
 name = "project"
 harness = false
 
+[[bench]]
+name = "patches"
+harness = false
+
 [lints]
 workspace = true
