@@ -27,6 +27,39 @@ pesado. Además, los clones comparten IP y MAC, y crear interfaces de red en el 
   fallo en un dispositivo no debe dar el anfitrión.
 - **Ningún directorio del anfitrión se monta dentro.** El código entra como copia y sale como parche.
 
+## El agente, sin manos fuera
+
+`mitosis agent` lanza Claude Code con las herramientas de una máquina y ninguna más. Comprobado el 2026-12-25 con
+la versión 2.1.357: se puede. La prueba usa el programa de verdad con una API de mentira, cuyo modelo pide todo lo
+que se le ocurre, así que no gasta cupo ni depende de lo que un modelo quiera intentar.
+
+- **Quitarle sus herramientas no basta** (`--tools ""`). Siguen los servidores MCP del usuario y de su cuenta, que
+  pueden controlar el equipo entero; se lanzan las órdenes de sus ajustes (hooks); y un `@/ruta` en el encargo mete
+  ese fichero en la conversación sin usar ninguna herramienta.
+- **Por eso van juntas** `--strict-mcp-config`, `--setting-sources ""` y `--restricted`, y la carpeta de trabajo es una
+  recién creada y vacía. En esta versión se solapan: cada una de las dos últimas ya quita también los servidores.
+  Solo `--restricted` cierra lo de `@/ruta`.
+- **No se confía en las opciones, que pueden cambiar.** Antes de trabajar, Claude Code dice qué herramientas y
+  servidores tiene; si hay algo que no sea nuestro, o si no lo dice, se le mata.
+- Hay una que no anuncia, `DeferredToolPlaceholder`: un relleno sin función. La prueba la llama y falla.
+- Del entorno solo pasan unas pocas variables: las de la sesión, el proxy y dónde están las cosas.
+
+**Sin cubrir**: Claude Code le cuenta al modelo el correo de la cuenta, y nada impide que lo escriba dentro. Las
+credenciales no, porque no las ve. Y su proceso corre en el anfitrión sin encerrar: la jaula es no tener herramientas.
+
+## Las herramientas
+
+- **`mitosis mcp <máquina>` es un servidor MCP por máquina**: ejecutar, leer, escribir, cambiar un trozo y buscar. Está
+  hecho a mano, con `serde_json`: de MCP solo hacen falta cuatro mensajes.
+- **Cambiar un trozo se hace fuera**, leyendo y escribiendo el fichero entero. Sin ella, el modelo tendría que
+  repetirlo por cada línea que toca.
+- **Buscar va en el agente de dentro** y no con el `grep` de la imagen: el de BusyBox no sabe saltarse `.git` ni los
+  binarios. Usa `regex-lite`, que no se atasca con ninguna expresión.
+- **Lo que vuelve tiene tope** (30 KiB; de una salida larga se quedan el principio y el final) y no lleva caracteres de
+  control. Todo tiene plazo, y al vencer o al cancelarse se mata lo que se hubiera lanzado.
+- **Escribir conserva los permisos y sigue los enlaces**: si no, cada cambio saldría en el parche con un modo o un tipo
+  de fichero distintos.
+
 ## El encierro del proceso
 
 El invitado que tomase el proceso de su máquina tendría la memoria de ese clon, su capa de disco y los
@@ -193,6 +226,6 @@ prueba.
 
 ## Consecuencias
 
-- Hay que confirmar en su fase, con la versión del agente que haya, que sus herramientas propias
-  quedan desactivadas de verdad. Si no se puede, la jaula no vale y este ADR se revisa.
+- Si una versión de Claude Code deja de poder encerrarse, `mitosis agent` se niega a trabajar. Mejor eso que una jaula
+  abierta.
 - Veinte agentes gastan veinte veces el cupo. El número por defecto será bajo y el tope, explícito.
