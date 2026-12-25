@@ -147,8 +147,13 @@ fn assert_said(output: &Output, expected: &str) {
 #[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
 fn every_agent_leaves_only_its_patch() {
     let course = Course::new(LEAVING, TEST);
+    let cpus = ["--cpus=3", "--prepare=test $(nproc) = 3"];
     let options = ["--agents=6", "--budget=3", "--timeout=5", "--room=64"];
-    let race = course.race(&options).arg("--claude=./claude").output();
+    let race = course
+        .race(&options)
+        .args(cpus)
+        .arg("--claude=./claude")
+        .output();
     let race = race.unwrap();
     assert_eq!(race.status.code(), Some(0), "{race:?}");
     assert_eq!(

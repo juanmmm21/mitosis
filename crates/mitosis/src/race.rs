@@ -83,8 +83,9 @@ pub struct RaceArgs {
     linux: LinuxArgs,
     /// Processors of every machine, also while preparing
     ///
-    /// All the machines together never use more than the agents or these, whichever is more, plus one.
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=i64::from(MAX_CPUS)))]
+    /// All the machines together never use more than the agents or these, whichever is more, plus one. Compiling
+    /// with more of them also takes more memory. By default 4, or as many as this computer has.
+    #[arg(long, default_value_t = usual_cpus(), hide_default_value = true, value_parser = clap::value_parser!(u8).range(1..=i64::from(MAX_CPUS)))]
     cpus: u8,
     /// Root disk: an ext4 image with git and whatever the project needs
     #[arg(long, env = "MITOSIS_DISK")]
@@ -98,6 +99,13 @@ pub struct RaceArgs {
     /// Claude Code executable
     #[arg(long, default_value = "claude")]
     claude: PathBuf,
+}
+
+/// A partir de cuatro, preparar mejora ya poco y el escritorio se queda sin sitio.
+fn usual_cpus() -> u8 {
+    const USUAL: u8 = 4;
+    let host = thread::available_parallelism().map_or(1, usize::from);
+    u8::try_from(host).map_or(USUAL, |host| host.min(USUAL))
 }
 
 #[derive(Debug, thiserror::Error)]
