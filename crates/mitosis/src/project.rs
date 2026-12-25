@@ -53,8 +53,14 @@ pub enum ProjectError {
     Prepare(Ending),
     #[error("saving the prepared project: {0}")]
     Settle(String),
-    #[error("the project was not ready in {} s", .0.as_secs())]
+    #[error("it took more than {} s", .0.as_secs())]
     TimedOut(Duration),
+    #[error("collecting the changes: {0}")]
+    Collect(String),
+    #[error("the changes do not make an acceptable patch: {0}")]
+    Patch(String),
+    #[error("the patch is larger than {} MiB", .0 >> 20)]
+    PatchTooLarge(usize),
     #[error(transparent)]
     Client(#[from] ClientError),
     #[error(transparent)]
@@ -78,8 +84,8 @@ impl Display for Ending {
 /// esté en git, que es donde suelen vivir las claves.
 #[derive(Clone, Debug)]
 pub struct Project {
-    repository: PathBuf,
-    tree: String,
+    pub(crate) repository: PathBuf,
+    pub(crate) tree: String,
 }
 
 /// Cómo dejar un proyecto listo para trabajar en él.
@@ -127,13 +133,8 @@ impl Project {
         recipe: Recipe<'_>,
         output: impl FnMut(Output<'_>) -> io::Result<()>,
     ) -> Result<Prepared, ProjectError> {
-        let call = Call::default();
-        let inside = Inside {
-            machine: &machine,
-            call: &call,
-        };
-        let base = call.within(recipe.limit, || {
-            self.load(&inside)?;
+        let base = Inside::within(&machine, recipe.limit, |inside| {
+            self.load(inside)?;
             if !recipe.script.is_empty() {
                 let status = inside.run(shell(recipe.script), PROJECT_DIRECTORY, None, output)?;
                 if status != ExitStatus::Code(0) {
@@ -142,12 +143,7 @@ impl Project {
             }
             let settle = inside.quiet(&["sh", "-c", SETTLE], PROJECT_DIRECTORY, None)?;
             commit_in(&settle.map_err(ProjectError::Settle)?)
-        });
-        // Aunque acabase bien: con el plazo vencido, lo de dentro puede haberse cortado a medias.
-        if let Some(Stop::TimedOut(limit)) = call.stopped() {
-            return Err(ProjectError::TimedOut(limit));
-        }
-        let base = base?;
+        })?;
         let template = machine.freeze()?;
         Ok(Prepared { template, base })
     }
@@ -189,6 +185,19 @@ impl Project {
     }
 }
 
+/// Ejecuta una orden de shell en el proyecto de una máquina y dice cómo acabó. `output` recibe lo que diga, tal
+/// cual.
+pub fn try_out(
+    machine: &Running,
+    script: &str,
+    limit: Duration,
+    output: impl FnMut(Output<'_>) -> io::Result<()> + Send,
+) -> Result<ExitStatus, ProjectError> {
+    Inside::within(machine, limit, |inside| {
+        inside.run(shell(script), PROJECT_DIRECTORY, None, output)
+    })
+}
+
 /// Al soltarlo no queda nada en marcha.
 struct Packer(Child);
 
@@ -199,14 +208,33 @@ impl Drop for Packer {
     }
 }
 
-/// Las órdenes que se dan dentro mientras se prepara.
-struct Inside<'a> {
+/// Las órdenes que se dan dentro de una máquina con un plazo para todas.
+pub(crate) struct Inside<'a> {
     machine: &'a Running,
     call: &'a Call,
 }
 
 impl Inside<'_> {
-    fn run(
+    pub fn within<T: Send>(
+        machine: &Running,
+        limit: Duration,
+        work: impl FnOnce(&Inside<'_>) -> Result<T, ProjectError>,
+    ) -> Result<T, ProjectError> {
+        let call = Call::default();
+        let result = call.within(limit, || {
+            work(&Inside {
+                machine,
+                call: &call,
+            })
+        });
+        match call.stopped() {
+            // Aunque acabase bien: con el plazo vencido, lo de dentro puede haberse cortado a medias.
+            Some(Stop::TimedOut(limit)) => Err(ProjectError::TimedOut(limit)),
+            _ => result,
+        }
+    }
+
+    pub fn run(
         &self,
         arguments: Vec<Vec<u8>>,
         directory: &str,
@@ -263,7 +291,7 @@ fn commit_in(said: &str) -> Result<String, ProjectError> {
     }
 }
 
-fn git(repository: &Path) -> process::Command {
+pub(crate) fn git(repository: &Path) -> process::Command {
     let mut command = process::Command::new("git");
     command.arg("-C").arg(repository);
     // Lanzado desde un hook, git manda su repositorio por aquí y ganaría al que se pide.
@@ -289,11 +317,11 @@ fn ask(repository: &Path, arguments: &[&str]) -> Result<String, ProjectError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
-    fn repository() -> tempfile::TempDir {
+    pub fn repository() -> tempfile::TempDir {
         let folder = tempfile::tempdir().unwrap();
         fs::write(folder.path().join("a"), "one\n").unwrap();
         commands(folder.path(), &[&["init", "-q"], &["add", "a"]]);
@@ -301,13 +329,13 @@ mod tests {
         folder
     }
 
-    fn commit(path: &Path) {
+    pub fn commit(path: &Path) {
         let identity = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
         let commit = ["commit", "-q", "--no-verify", "--no-gpg-sign", "-m", "x"];
         commands(path, &[&[identity.as_slice(), &commit].concat()]);
     }
 
-    fn commands(path: &Path, commands: &[&[&str]]) {
+    pub fn commands(path: &Path, commands: &[&[&str]]) {
         for arguments in commands {
             assert!(git(path).args(*arguments).status().unwrap().success());
         }
