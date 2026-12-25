@@ -84,7 +84,12 @@ impl Interest {
         let mut fds: Vec<_> = sources
             .map(|(fd, events)| PollFd::from_borrowed_fd(fd.as_fd(), *events))
             .collect();
-        Ok(poll(&mut fds, Some(&Timespec::default()))? > 0)
+        loop {
+            match poll(&mut fds, Some(&Timespec::default())) {
+                Err(Errno::INTR) => {}
+                ready => return Ok(ready? > 0),
+            }
+        }
     }
 
     /// Espera a que pase algo de eso o a que llegue un aviso.
