@@ -102,6 +102,13 @@ The image comes from a Dockerfile, so any other will do. There is one with Rust:
 guest/image/build.sh --context guest/rust --size 8G --output images/rust.ext4
 ```
 
+To keep using it from anywhere, `scripts/install.sh` copies the executable to `~/.local/bin` and the kernel, the `init` and the Rust image (or the one you pass) to `~/.local/share/mitosis`. Their paths are written to `~/.config/mitosis/env`, to be loaded before running it:
+
+```bash
+scripts/install.sh
+set -a; source ~/.config/mitosis/env; set +a
+```
+
 ## Use
 
 ### Machines
@@ -182,6 +189,7 @@ CI runs them too, with real machines, except the test that needs Claude Code ins
 - **`no access to /dev/kvm`**: turn on virtualization in the firmware, and add your user to the group that owns the device (usually `kvm`).
 - **It cannot set the limits**: there is no systemd user session, as in some containers. `mitosis run --no-limits` works without them; `race` needs them.
 - **A clone runs out of memory while compiling**: more CPUs compile more at once and use more memory. Raise `--memory`, and `--room` if you had set it.
+- **The linker dies with `Bus error`**: the machine's disk is full. Build the image again with a larger `--size`; it only takes what it holds.
 - **`the test command cannot run`**: the image lacks that program. Build one with what the project needs and pass it with `--disk`.
 
 ## License
