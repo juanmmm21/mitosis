@@ -26,6 +26,9 @@ envolver uno de ellos. A la vez, tiene que servir de jaula en un PC de escritori
   desatasca; interrumpirla sin más, no.
 - **Kernel invitado propio**: última LTS, con configuración mínima y sin módulos, compilado por un
   script con la versión y el SHA-256 fijados.
+- **Sin mitigaciones de CPU en el kernel invitado.** Ahí protegerían al kernel de dentro de sus propios programas, y
+  la máquina entera es de un solo agente, que ya es administrador. Al anfitrión y a los demás clones los protegen las
+  del kernel del anfitrión, que tienen que estar puestas: mitosis no las comprueba.
 - **Una máquina, un proceso; un hilo por vCPU.** Código síncrono, sin `tokio`: el camino caliente
   son `ioctl` y colas en memoria.
 - **Nada necesita root.** Basta con permiso sobre `/dev/kvm`.

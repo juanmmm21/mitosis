@@ -159,6 +159,28 @@ no existen y sin IPv4, y descargas desde los dos.
 Comprobado con internet de verdad: con `github.com:443` permitido, `git ls-remote` funciona; `github.com:22`, otra
 dirección y otro nombre se rechazan.
 
+## Entradas hostiles
+
+- **Fuzzing guiado por cobertura** (`scripts/fuzz.sh`, carpeta `fuzz/`) de lo que toca el invitado: disco, canal y
+  red a través de sus registros y sus colas. Y de lo que leen los procesos que no están encerrados: las llamadas de
+  la red, lo que contesta el agente y la plantilla que entrega una máquina.
+- **libFuzzer con Rust estable.** Lo que pide nightly en `cargo-fuzz` son los sanitizers, que buscan fallos de
+  `unsafe`, y en los dispositivos no lo hay. El proyecto de fuzzing va fuera del workspace para no compilar libFuzzer
+  en cada prueba.
+- **Al azar no se llega lejos**: casi ninguna entrada abría una conexión. El invitado de pruebas sabe hacerlo todo
+  bien y desde ahí se porta mal: encadena descriptores en bucle, miente en las longitudes, cambia la memoria mientras
+  se lee y retoca el estado al congelar.
+- **No se busca solo un pánico.** También es un fallo que un dispositivo no se duerma cuando nadie hace nada, que
+  rechace su propio estado al despertar, que un clon vea otro disco o que se acepte un fichero que aún se puede
+  cambiar.
+- En la CI corre 45 segundos por objetivo, desde cero. Lo que encuentre se convierte en una prueba normal.
+- **Lo que se lee de otro proceso tiene tope de elementos**, no solo de bytes: una lista vacía ocupa un byte en el
+  mensaje y 24 en memoria. Con un mensaje de 64 MiB, una máquina tomada hacía gastar 1,6 GB al supervisor, que no
+  está dentro de ningún tope. Ahora son 160 MB en el peor caso medido.
+
+**Sin cubrir**: el estado de la CPU, que comprueba KVM, y los plazos de TCP, que dependen del reloj y ya tienen su
+prueba.
+
 ## Elegir ganador
 
 1. Se prepara una plantilla con el repo, las dependencias y la compilación en caliente.
