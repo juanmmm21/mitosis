@@ -5,6 +5,7 @@ use mitosis::Error::Control;
 use mitosis::{AllowList, Boot, Destination, Limits, Running, Supervisor};
 use mt_protocol::ClientError::{Closed, Protocol};
 use mt_protocol::{Client, ExitStatus, Output};
+use rustix::net::{Shutdown, shutdown};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
@@ -106,8 +107,30 @@ pub fn run(
     }
 }
 
+/// Se puede llegar a la máquina por su nombre mientras dura `work`.
+pub fn reachable<T>(listener: &UnixListener, machine: &Running, work: impl FnOnce() -> T) -> T {
+    thread::scope(|scope| {
+        scope.spawn(|| serve_callers(listener, machine));
+        // Dentro, para que el hilo acabe también si `work` entra en pánico.
+        let _closed = Closing(listener);
+        work()
+    })
+}
+
+/// Al soltarlo, quien esperaba conexiones deja de esperar y a quien llame se le rechaza.
+struct Closing<'a>(&'a UnixListener);
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        // Solo falla si ya estaba cerrado.
+        let _ = shutdown(self.0, Shutdown::Both);
+    }
+}
+
 /// Pasa a la máquina cada conexión de `mitosis exec`.
 fn serve_callers(listener: &UnixListener, machine: &Running) {
+    // Si la máquina ya no está, que nadie se quede esperando a que le atiendan.
+    let _closed = Closing(listener);
     for stream in listener.incoming() {
         let handed_over = match stream {
             Ok(stream) => machine.hand_over(&stream).is_ok(),
@@ -116,7 +139,7 @@ fn serve_callers(listener: &UnixListener, machine: &Running) {
                 io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
             ),
         };
-        // Insistir sería dar vueltas en vacío; al soltar el socket, a quien llame se le rechaza.
+        // Insistir sería dar vueltas en vacío.
         if !handed_over {
             return;
         }

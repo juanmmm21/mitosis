@@ -1,0 +1,361 @@
+//! Varios agentes con el mismo encargo, cada uno en un clon de la misma plantilla. De cada uno sale un parche.
+
+use crate::names::{Names, Reservation};
+use crate::run::reachable;
+use crate::{Error, LinuxArgs};
+use clap::Args;
+use mitosis::{
+    Agent, AgentError, AllowList, Boot, Destination, Limits, PROJECT_DIRECTORY, Patch, Prepared,
+    Project, ProjectError, Recipe, Report, Running, Supervisor, try_out,
+};
+use mt_protocol::{ExitStatus, Output};
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// El proceso de un clon y sus tablas de páginas.
+const CLONE_OVERHEAD: u64 = 64 << 20;
+const FAMILY_OVERHEAD: u64 = 128 << 20;
+/// Lo que devuelve un shell que no puede ejecutar lo que se le pide.
+const NOT_EXECUTABLE: u8 = 126;
+const NOT_FOUND: u8 = 127;
+/// Han trabajado, pero no hay ningún parche.
+const NO_PATCH: u8 = 1;
+
+#[derive(Debug, Args)]
+pub struct RaceArgs {
+    /// What every agent has to do
+    task: String,
+    /// Git repository of the project
+    #[arg(long, default_value = ".")]
+    repository: PathBuf,
+    /// Commit or branch to start from; what is not committed is left out
+    #[arg(long, default_value = "HEAD")]
+    revision: String,
+    /// Shell command that installs the dependencies and compiles the project, once for everybody
+    #[arg(long, value_name = "COMMAND", default_value = "")]
+    prepare: String,
+    /// Domain and port that can be reached while preparing, and only then; can be repeated
+    #[arg(long, value_name = "DOMAIN:PORT")]
+    allow: Vec<Destination>,
+    /// Shell command that passes when the project is right
+    #[arg(long, value_name = "COMMAND")]
+    test: String,
+    /// How many agents compete
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=32))]
+    agents: u32,
+    /// Most that all the agents together can spend, in dollars at API prices
+    ///
+    /// Everyone gets an equal share. Claude Code checks it between turns, so the last one can go over. With a
+    /// subscription nothing is charged, but it is still a measure of the quota used.
+    #[arg(long, value_name = "USD", value_parser = crate::money)]
+    budget: f64,
+    /// Folder for the patches; it must be new or empty
+    #[arg(long, value_name = "PATH")]
+    output: PathBuf,
+    /// Model, as Claude Code calls it
+    #[arg(long)]
+    model: Option<String>,
+    /// Stop every agent after this many seconds and keep what it has done
+    #[arg(long, default_value_t = 1800)]
+    timeout: u64,
+    /// Seconds to prepare the project
+    #[arg(long, value_name = "SECONDS", default_value_t = 1800)]
+    prepare_timeout: u64,
+    /// Seconds to run the tests
+    #[arg(long, value_name = "SECONDS", default_value_t = 600)]
+    test_timeout: u64,
+    #[command(flatten)]
+    linux: LinuxArgs,
+    /// Root disk: an ext4 image with git and whatever the project needs
+    #[arg(long, env = "MITOSIS_DISK")]
+    disk: PathBuf,
+    /// Memory that every clone can write, in MiB; as much as the guest has by default
+    #[arg(long)]
+    room: Option<u64>,
+    /// Directory for the temporary files with the machines' writes
+    #[arg(long, default_value = "/var/tmp")]
+    scratch: PathBuf,
+    /// Claude Code executable
+    #[arg(long, default_value = "claude")]
+    claude: PathBuf,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RaceError {
+    #[error("{0} is not empty")]
+    OutputInUse(PathBuf),
+    #[error("the test command cannot run: exit code {0}")]
+    BrokenTest(u8),
+    #[error("running the tests before any change: {0}")]
+    Test(#[source] ProjectError),
+    #[error("not every agent can have a machine, so none has started: {0}")]
+    Clones(#[source] mitosis::Error),
+}
+
+/// Un agente a punto de empezar.
+struct Contestant {
+    number: u32,
+    name: String,
+    machine: Running,
+    listener: UnixListener,
+    _reservation: Reservation,
+}
+
+struct Attempt {
+    report: Result<Report, AgentError>,
+    /// Lo que haya cambiado, si llegó a trabajar.
+    changes: Option<Result<Option<Patch>, ProjectError>>,
+    elapsed: Duration,
+}
+
+pub fn race(args: &RaceArgs) -> Result<u8, Error> {
+    // Lo que puede fallar sin esperar, antes que nada.
+    claim(&args.output)?;
+    let names = Names::of_user()?;
+    let mitosis = std::env::current_exe().map_err(Error::Itself)?;
+    let project = Project::open(&args.repository, &args.revision)?;
+    let supervisor = Supervisor::new(args.scratch.clone(), Some(args.limits()))?;
+
+    let start = Instant::now();
+    let prepared = args.prepare(&project, &supervisor)?;
+    eprintln!("project ready in {:.1} s", start.elapsed().as_secs_f64());
+    args.check_tests(&supervisor, &prepared)?;
+
+    // Todos antes de que empiece ninguno: si no caben, no se ha gastado nada.
+    let contestants = (1..=args.agents)
+        .map(|number| enter(number, &names, &supervisor, &prepared))
+        .collect::<Result<Vec<_>, _>>()?;
+    let task = args.briefing();
+    let attempts: Vec<_> = thread::scope(|scope| {
+        let running: Vec<_> = contestants
+            .into_iter()
+            .map(|contestant| {
+                let (task, mitosis) = (&task, &mitosis);
+                let (project, prepared) = (&project, &prepared);
+                scope.spawn(move || {
+                    let number = contestant.number;
+                    let attempt = args.compete(contestant, mitosis, task, project, prepared);
+                    tell(number, &attempt);
+                    let saved = save(&args.output, number, &attempt);
+                    (attempt, saved)
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+
+    let costs = attempts.iter().map(|(attempt, _)| attempt.cost());
+    // `sum` de nada da menos cero, y se vería el signo.
+    let known = costs.clone().flatten().fold(0.0, |sum, cost| sum + cost);
+    let unknown = costs.filter(Option::is_none).count();
+    let note = match unknown {
+        0 => String::new(),
+        count => format!(", without {count} that did not say"),
+    };
+    eprintln!("spent ${known:.3} of ${:.2}{note}", args.budget);
+    let mut code = NO_PATCH;
+    for (_, saved) in attempts {
+        if let Some(path) = saved? {
+            println!("{}", path.display());
+            code = 0;
+        }
+    }
+    Ok(code)
+}
+
+impl RaceArgs {
+    fn limits(&self) -> Limits {
+        let (memory, room) = (self.linux.memory_size(), self.room());
+        Limits {
+            // La plantilla puede llegar a ser la RAM entera.
+            memory: memory + u64::from(self.agents) * (room + CLONE_OVERHEAD) + FAMILY_OVERHEAD,
+            room,
+            cpus: self.agents + 1,
+        }
+    }
+
+    /// En bytes. Un clon no puede escribir más que toda su RAM.
+    fn room(&self) -> u64 {
+        let memory = self.linux.memory_size();
+        self.room
+            .map_or(memory, |room| room.saturating_mul(1 << 20).min(memory))
+    }
+
+    fn prepare(&self, project: &Project, supervisor: &Supervisor) -> Result<Prepared, Error> {
+        let mut online = supervisor.clone();
+        if !self.allow.is_empty() {
+            online = online.reaching(Arc::new(AllowList::new(self.allow.clone())));
+        }
+        let machine = online.boot(Boot {
+            kernel: &self.linux.kernel,
+            init: &self.linux.init,
+            disk: &self.disk,
+            memory: self.linux.memory_size(),
+            command_line: &self.linux.command_line(),
+            verbose: self.linux.verbose,
+        })?;
+        let recipe = Recipe {
+            script: &self.prepare,
+            limit: Duration::from_secs(self.prepare_timeout),
+        };
+        Ok(project.prepare(machine, recipe, show)?)
+    }
+
+    /// En un clon que se tira. Que fallen es lo normal si el encargo es arreglarlas; que no se puedan ejecutar
+    /// es que la orden o la preparación están mal, y ningún agente lo arreglaría.
+    fn check_tests(&self, supervisor: &Supervisor, prepared: &Prepared) -> Result<(), Error> {
+        let machine = supervisor.clone_of(&prepared.template)?;
+        let limit = Duration::from_secs(self.test_timeout);
+        match try_out(&machine, &self.test, limit, show).map_err(RaceError::Test)? {
+            ExitStatus::Code(0) => eprintln!("the tests already pass before any change"),
+            ExitStatus::Code(code @ (NOT_EXECUTABLE | NOT_FOUND)) => {
+                return Err(RaceError::BrokenTest(code).into());
+            }
+            _ => eprintln!("the tests fail before any change"),
+        }
+        Ok(())
+    }
+
+    fn briefing(&self) -> String {
+        format!(
+            "The project is in {PROJECT_DIRECTORY}, inside your machine, with its dependencies ready. There is no \
+             network. Do the task below by changing the files there: your changes are collected when you finish, \
+             committed or not. This command tells whether the project is right:\n\n{}\n\nTask:\n\n{}",
+            self.test, self.task
+        )
+    }
+
+    fn compete(
+        &self,
+        contestant: Contestant,
+        mitosis: &Path,
+        task: &str,
+        project: &Project,
+        prepared: &Prepared,
+    ) -> Attempt {
+        let agent = Agent {
+            program: &self.claude,
+            mitosis,
+            machine: &contestant.name,
+            directory: PROJECT_DIRECTORY,
+            model: self.model.as_deref(),
+            budget: Some(self.budget / f64::from(self.agents)),
+        };
+        let machine = &contestant.machine;
+        let start = Instant::now();
+        let report = reachable(&contestant.listener, machine, || {
+            agent.work(task, Some(Duration::from_secs(self.timeout)))
+        });
+        let elapsed = start.elapsed();
+        // Quedarse sin tiempo o sin cupo no quita que lo hecho pueda valer.
+        let worked = matches!(report, Ok(_) | Err(AgentError::TimedOut(_)));
+        Attempt {
+            changes: worked.then(|| project.changes(prepared, machine)),
+            report,
+            elapsed,
+        }
+    }
+}
+
+impl Attempt {
+    fn cost(&self) -> Option<f64> {
+        self.report.as_ref().ok()?.cost
+    }
+}
+
+/// Los parches de otra vez han costado cupo: no se pisan.
+fn claim(output: &Path) -> Result<(), Error> {
+    let error = |source| Error::File {
+        path: output.to_owned(),
+        source,
+    };
+    fs::create_dir_all(output).map_err(error)?;
+    let mut entries = fs::read_dir(output).map_err(error)?;
+    if entries.next().is_some() {
+        return Err(RaceError::OutputInUse(output.to_owned()).into());
+    }
+    Ok(())
+}
+
+fn enter(
+    number: u32,
+    names: &Names,
+    supervisor: &Supervisor,
+    prepared: &Prepared,
+) -> Result<Contestant, Error> {
+    let name = format!("race-{}-{number}", process::id());
+    let (listener, reservation) = names.reserve(&name)?;
+    let machine = supervisor
+        .clone_of(&prepared.template)
+        .map_err(RaceError::Clones)?;
+    eprintln!("agent {number} works in {name}");
+    Ok(Contestant {
+        number,
+        name,
+        machine,
+        listener,
+        _reservation: reservation,
+    })
+}
+
+fn show(output: Output<'_>) -> io::Result<()> {
+    let (Output::Stdout(data) | Output::Stderr(data)) = output;
+    io::stderr().write_all(data)
+}
+
+fn tell(number: u32, attempt: &Attempt) {
+    let ending = match &attempt.report {
+        Ok(Report { answer: Ok(_), .. }) => "finished".to_owned(),
+        Ok(Report {
+            answer: Err(reason),
+            ..
+        }) => format!("could not finish ({reason})"),
+        Err(error) => error.to_string(),
+    };
+    let cost = match attempt.cost() {
+        Some(cost) => format!(", ${cost:.3}"),
+        None => String::new(),
+    };
+    let changes = match &attempt.changes {
+        None => String::new(),
+        Some(Ok(None)) => ", no changes".to_owned(),
+        Some(Ok(Some(patch))) => format!(", {patch}"),
+        Some(Err(error)) => format!(", no patch: {error}"),
+    };
+    let elapsed = attempt.elapsed.as_secs();
+    eprintln!("agent {number}: {ending}, {elapsed} s{cost}{changes}");
+}
+
+/// Guarda lo que contestó y su parche, y dice dónde queda este.
+fn save(folder: &Path, number: u32, attempt: &Attempt) -> Result<Option<PathBuf>, Error> {
+    let write = |kind: &str, content: &[u8]| {
+        let path = folder.join(format!("{number}.{kind}"));
+        match fs::write(&path, content) {
+            Ok(()) => Ok(path),
+            Err(source) => Err(Error::File { path, source }),
+        }
+    };
+    if let Ok(Report {
+        answer: Ok(answer), ..
+    }) = &attempt.report
+    {
+        write("txt", answer.as_bytes())?;
+    }
+    match &attempt.changes {
+        Some(Ok(Some(patch))) => write("patch", &patch.bytes).map(Some),
+        _ => Ok(None),
+    }
+}

@@ -1,10 +1,12 @@
 mod names;
+mod race;
 mod run;
 
 use clap::{Args, Parser, Subcommand};
 use mitosis::{Agent, Destination, Toolbox};
 use mt_vm::{Config, Host, Initramfs, Machine, Outcome};
 use names::{NameError, Names};
+use race::{RaceArgs, RaceError, race};
 use run::{Program, execute};
 use std::io;
 use std::os::fd::AsFd;
@@ -72,6 +74,11 @@ enum Command {
     ///
     /// Its only tools are the ones of `mitosis mcp`. If it announces anything else, it is stopped.
     Agent(AgentArgs),
+    /// Give the same task to several agents, each in its own clone of a prepared project
+    ///
+    /// The project is copied into a machine, prepared and frozen. Every agent works in a clone without network,
+    /// and all that comes out of it is a patch. The repository is not touched. Needs a systemd user session.
+    Race(Box<RaceArgs>),
     /// Serve the tools of a named machine to an agent, over MCP on standard input and output
     #[command(name = mitosis::MCP_COMMAND)]
     Mcp {
@@ -201,6 +208,10 @@ enum Error {
     Agent(#[from] mitosis::AgentError),
     #[error("the agent could not finish: {0}")]
     Unfinished(String),
+    #[error(transparent)]
+    Project(#[from] mitosis::ProjectError),
+    #[error(transparent)]
+    Race(#[from] RaceError),
     #[error("serving the tools of the machine: {0}")]
     Tools(#[source] io::Error),
     #[error("finding this program: {0}")]
@@ -231,6 +242,7 @@ fn main() -> ExitCode {
         ),
         Command::Exec { name, program } => exec(&name, program),
         Command::Agent(args) => agent(&args),
+        Command::Race(args) => race(&args),
         Command::Mcp { name, place } => mcp(name, &place),
         Command::Machine => machine(),
     };
