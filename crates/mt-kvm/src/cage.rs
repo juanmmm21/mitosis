@@ -159,6 +159,12 @@ fn rules() -> Vec<(libc::c_long, Rule)> {
         mask: libc::PROT_EXEC as u32,
         value: 0,
     };
+    // Con esto, un envío abre una conexión sin pasar por `connect`, y Landlock no siempre lo ha mirado.
+    let not_connecting = |argument| Bits {
+        argument,
+        mask: libc::MSG_FASTOPEN as u32,
+        value: 0,
+    };
     let mut rules = vec![(libc::SYS_ioctl, OneOf(1, requests))];
     let allowed = [
         libc::SYS_read,
@@ -168,11 +174,8 @@ fn rules() -> Vec<(libc::c_long, Rule)> {
         libc::SYS_ppoll,
         libc::SYS_futex,
         libc::SYS_recvfrom,
-        libc::SYS_sendto,
         libc::SYS_recvmsg,
-        libc::SYS_sendmsg,
         libc::SYS_shutdown,
-        libc::SYS_setsockopt,
         libc::SYS_close,
         libc::SYS_fstat,
         libc::SYS_lseek,
@@ -201,6 +204,13 @@ fn rules() -> Vec<(libc::c_long, Rule)> {
     ];
     rules.extend(allowed.map(|call| (call, Allow)));
     rules.extend([
+        (libc::SYS_sendto, not_connecting(3)),
+        (libc::SYS_sendmsg, not_connecting(2)),
+        // Lo de cualquier socket, no lo propio de IP o de TCP.
+        (
+            libc::SYS_setsockopt,
+            OneOf(1, vec![libc::SOL_SOCKET as u32]),
+        ),
         (libc::SYS_mmap, not_executable(2)),
         (libc::SYS_mprotect, not_executable(2)),
         // Sin F_SETOWN, que haría llegar señales a otros procesos.
@@ -409,12 +419,21 @@ mod tests {
     ];
 
     /// Lo que mata al proceso, aunque la llamada fuese a fallar igual.
-    const WITH_CALLS: [(&str, Attempt); 18] = [
+    const WITH_CALLS: [(&str, Attempt); 21] = [
         ("open", || File::open("/dev/null").map(|_| ())),
         ("ask about a path", || call(libc::SYS_access, [0, 0, 0, 0])),
         ("delete", || call(libc::SYS_unlink, [0, 0, 0, 0])),
         ("socket", || UnixStream::pair().map(|_| ())),
         ("connect", || call(libc::SYS_connect, [-1, 0, 0, 0])),
+        ("connect by sending", || {
+            call(libc::SYS_sendto, [-1, 0, 0, libc::MSG_FASTOPEN.into()])
+        }),
+        ("connect by sending a message", || {
+            call(libc::SYS_sendmsg, [-1, 0, libc::MSG_FASTOPEN.into(), 0])
+        }),
+        ("tune TCP", || {
+            call(libc::SYS_setsockopt, [-1, libc::IPPROTO_TCP.into(), 0, 0])
+        }),
         ("execute", || call(libc::SYS_execve, [0, 0, 0, 0])),
         ("fork", || {
             call(libc::SYS_clone, [libc::SIGCHLD.into(), 0, 0, 0])
