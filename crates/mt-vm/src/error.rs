@@ -32,8 +32,12 @@ pub enum Error {
     Template(&'static str),
     #[error("the guest memory is still in use")]
     MemoryInUse,
-    #[error("waiting on the guest channel failed: {0}")]
-    Channel(#[source] io::Error),
+    #[error("waiting on the {name} failed: {source}")]
+    Waiting {
+        name: &'static str,
+        #[source]
+        source: io::Error,
+    },
     #[error("the vCPU stopped: {reason}\n{registers}")]
     Crashed {
         reason: String,

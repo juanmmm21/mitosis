@@ -312,7 +312,11 @@ fn channel() -> (Vsock, Connector) {
     Vsock::new(ports).unwrap()
 }
 
-/// Una máquina con disco y canal; hay que ponerla en marcha para que el agente conteste.
+fn net() -> Net {
+    Net::new(GATEWAY_ADDRESS, None).unwrap()
+}
+
+/// Una máquina con disco, canal y red; hay que ponerla en marcha para que el agente conteste.
 fn machine_with_agent() -> (Machine<Console>, Connector) {
     let base = std::fs::File::open(path("MITOSIS_DISK")).unwrap();
     let disk = Overlay::new(Image::new(base).unwrap(), blank()).unwrap();
@@ -324,7 +328,7 @@ fn machine_with_agent() -> (Machine<Console>, Connector) {
             memory: 128 * MIB,
             disk: Some(disk),
             vsock: Some(vsock),
-            net: Some(Net::new(GATEWAY_ADDRESS)),
+            net: Some(net()),
         },
         &input("MITOSIS_KERNEL"),
         &initramfs.finish().unwrap(),
@@ -360,12 +364,13 @@ fn files_go_in_and_come_out() {
     assert!(connector.connect().is_err());
 }
 
-/// Un clon de una máquina con disco y canal.
+/// Un clon de una máquina con disco, canal y red.
 fn clone_of(template: &Template) -> (Machine<Console>, Connector) {
     let (vsock, connector) = channel();
     let fresh = Fresh {
         layer: Some(blank()),
         vsock: Some(vsock),
+        net: Some(net()),
     };
     let machine = Machine::from_template(&host(), template, fresh, Console::default()).unwrap();
     (machine, connector)
@@ -562,16 +567,23 @@ fn a_clone_needs_the_parts_its_template_had() {
     let outcome = run_for(&mut machine, Duration::from_millis(100));
     assert_eq!(outcome.unwrap(), Outcome::Interrupted);
     let template = machine.freeze().unwrap();
-    let clone = |layer: bool, vsock: bool| {
+    let clone = |layer: bool, vsock: bool, with_net: bool| {
         let fresh = Fresh {
             layer: layer.then(blank),
             vsock: vsock.then(|| channel().0),
+            net: with_net.then(net),
         };
         Machine::from_template(&host(), &template, fresh, Console::default()).map(|_| ())
     };
-    assert!(matches!(clone(true, false), Err(Error::PartMismatch(_))));
-    assert!(matches!(clone(false, true), Err(Error::PartMismatch(_))));
-    clone(true, true).unwrap();
+    for (layer, vsock, net) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let refused = clone(layer, vsock, net);
+        assert!(matches!(refused, Err(Error::PartMismatch(_))));
+    }
+    clone(true, true, true).unwrap();
 }
 
 #[test]
@@ -582,12 +594,18 @@ fn a_template_takes_no_parts_it_did_not_have() {
     let outcome = run_for(&mut machine, Duration::from_millis(20));
     assert_eq!(outcome.unwrap(), Outcome::Interrupted);
     let template = machine.freeze().unwrap();
-    let fresh = Fresh {
+    let layer = Fresh {
         layer: Some(blank()),
-        vsock: None,
+        ..Fresh::default()
     };
-    let clone = Machine::from_template(&host(), &template, fresh, Console::default());
-    assert!(matches!(clone, Err(Error::PartMismatch(_))));
+    let net = Fresh {
+        net: Some(net()),
+        ..Fresh::default()
+    };
+    for fresh in [layer, net] {
+        let clone = Machine::from_template(&host(), &template, fresh, Console::default());
+        assert!(matches!(clone, Err(Error::PartMismatch(_))));
+    }
 }
 
 #[test]

@@ -2,10 +2,9 @@ use crate::boot;
 use crate::bus::FrozenDevice;
 use crate::error::{Error, Result};
 use mt_devices::virtio::MmioState;
-use mt_devices::{Image, ImageState, SerialState, VsockState};
+use mt_devices::{Image, ImageState, NetState, SerialState, VsockState};
 use mt_kvm::{SealedMemory, VmState};
 use serde::{Deserialize, Serialize};
-use std::net::Ipv4Addr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 /// Una máquina congelada de la que se sacan clones. No cambia nunca: ni su memoria ni su disco.
@@ -29,7 +28,7 @@ pub struct TemplateState {
 enum DeviceState {
     Disk(MmioState, ImageState),
     Channel(MmioState, VsockState),
-    Network(MmioState, Ipv4Addr),
+    Network(MmioState, NetState),
 }
 
 impl Template {
@@ -46,8 +45,8 @@ impl Template {
             FrozenDevice::Channel(registers, state) => {
                 DeviceState::Channel(registers.clone(), state.clone())
             }
-            FrozenDevice::Network(registers, gateway) => {
-                DeviceState::Network(registers.clone(), *gateway)
+            FrozenDevice::Network(registers, state) => {
+                DeviceState::Network(registers.clone(), state.clone())
             }
         });
         let state = TemplateState {
@@ -78,9 +77,7 @@ impl Template {
                     FrozenDevice::Disk(registers, image.map_err(Error::Layer)?)
                 }
                 DeviceState::Channel(registers, state) => FrozenDevice::Channel(registers, state),
-                DeviceState::Network(registers, gateway) => {
-                    FrozenDevice::Network(registers, gateway)
-                }
+                DeviceState::Network(registers, state) => FrozenDevice::Network(registers, state),
             });
         }
         if files.next().is_some() {
@@ -107,5 +104,11 @@ impl TemplateState {
     pub fn has_channel(&self) -> bool {
         let is_channel = |device: &DeviceState| matches!(device, DeviceState::Channel(..));
         self.devices.iter().any(is_channel)
+    }
+
+    #[must_use]
+    pub fn has_network(&self) -> bool {
+        let is_network = |device: &DeviceState| matches!(device, DeviceState::Network(..));
+        self.devices.iter().any(is_network)
     }
 }

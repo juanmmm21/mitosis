@@ -4,7 +4,7 @@ use crate::dump::RegisterDump;
 use crate::error::{Error, Result};
 use crate::template::Template;
 use mt_devices::virtio::{Mmio, QueueError};
-use mt_devices::{BlankLayer, Block, Net, Overlay, Serial, Vsock, Waker};
+use mt_devices::{BlankLayer, Block, Net, Outward, Overlay, Serial, Vsock, Waker};
 use mt_kvm::{Exit, GuestMemory, Kicker, Kvm, PageMap, Vcpu, Vm};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,19 +53,23 @@ pub enum Outcome {
     Interrupted,
 }
 
-/// El vsock y lo que necesita el hilo que lo atiende.
+/// Un dispositivo con hilo propio y lo que necesita el hilo que lo atiende.
 #[derive(Debug)]
-struct Channel {
-    device: Arc<Mutex<Mmio<Vsock>>>,
+struct Served<D> {
+    device: Arc<Mutex<Mmio<D>>>,
     waker: Waker,
     line: u32,
 }
 
-impl Channel {
-    fn attach(bus: &mut Bus, vsock: Mmio<Vsock>) -> Result<Self> {
-        let waker = vsock.device().waker();
-        let device = Arc::new(Mutex::new(vsock));
-        let line = bus.attach(Device::Channel(Arc::clone(&device)))?;
+impl<D: Outward> Served<D> {
+    fn attach(
+        bus: &mut Bus,
+        device: Mmio<D>,
+        kind: impl FnOnce(Arc<Mutex<Mmio<D>>>) -> Device,
+    ) -> Result<Self> {
+        let waker = device.device().waker();
+        let device = Arc::new(Mutex::new(device));
+        let line = bus.attach(kind(Arc::clone(&device)))?;
         Ok(Self {
             device,
             waker,
@@ -73,16 +77,20 @@ impl Channel {
         })
     }
 
-    /// Atiende el canal hasta que `stop` valga `true`.
+    /// Atiende al dispositivo hasta que `stop` valga `true`.
     fn serve(&self, vm: &Vm, ram: &Ram, stop: &AtomicBool) -> Result<()> {
         while !stop.load(Ordering::Acquire) {
             let (interrupt, interest) = lock(&self.device)
-                .service(|vsock, queues| vsock.service(queues, ram))
-                .map_err(in_device("vsock"))?;
+                .service(|device, queues| device.service(queues, ram))
+                .map_err(in_device(D::NAME))?;
             if interrupt {
                 vm.pulse_irq(self.line)?;
             }
-            interest.wait(&self.waker).map_err(Error::Channel)?;
+            let waited = interest.wait(&self.waker);
+            waited.map_err(|source| Error::Waiting {
+                name: D::NAME,
+                source,
+            })?;
         }
         Ok(())
     }
@@ -95,7 +103,8 @@ pub struct Machine<W> {
     vm: Vm,
     serial: Serial<W>,
     bus: Bus,
-    channel: Option<Channel>,
+    channel: Option<Served<Vsock>>,
+    net: Option<Served<Net>>,
 }
 
 /// Lo que un clon no comparte con nadie. Lleva justo lo que tuviera la máquina original.
@@ -104,6 +113,7 @@ pub struct Fresh {
     /// Para lo que escriba en el disco.
     pub layer: Option<BlankLayer>,
     pub vsock: Option<Vsock>,
+    pub net: Option<Net>,
 }
 
 impl<W: Write> Machine<W> {
@@ -146,12 +156,13 @@ impl<W: Write> Machine<W> {
             bus.attach(Device::Disk(Mmio::new(Block::new(disk))))?;
         }
         let channel = match config.vsock {
-            Some(vsock) => Some(Channel::attach(&mut bus, Mmio::new(vsock))?),
+            Some(vsock) => Some(Served::attach(&mut bus, Mmio::new(vsock), Device::Channel)?),
             None => None,
         };
-        if let Some(net) = config.net {
-            bus.attach(Device::Network(Mmio::new(net)))?;
-        }
+        let net = match config.net {
+            Some(net) => Some(Served::attach(&mut bus, Mmio::new(net), Device::Network)?),
+            None => None,
+        };
         load(&mut vcpu, &memory, &bus)?;
         Ok(Self {
             vcpu,
@@ -159,12 +170,13 @@ impl<W: Write> Machine<W> {
             serial: Serial::new(console),
             bus,
             channel,
+            net,
         })
     }
 
     /// Congela la máquina. Solo vale tras [`Outcome::Interrupted`]. La original no sobrevive: quien
     /// quiera seguir con ella saca un clon, que sigue donde estaba salvo por las conexiones abiertas
-    /// con el agente, que se cierran.
+    /// con el agente y por la red, que se cierran.
     pub fn freeze(self) -> Result<Template> {
         let Self {
             vcpu,
@@ -172,6 +184,7 @@ impl<W: Write> Machine<W> {
             serial,
             mut bus,
             channel,
+            net,
         } = self;
         // Las interrupciones de lo que se acaba aquí forman parte del estado que se guarda después.
         for line in bus.drain()? {
@@ -180,7 +193,7 @@ impl<W: Write> Machine<W> {
         let state = vm.save(&vcpu)?;
         let (devices, ram) = bus.freeze()?;
         // Todos tienen la memoria a mano, y para sellarla no puede quedar nadie.
-        drop((vcpu, vm, channel));
+        drop((vcpu, vm, channel, net));
         let memory = Arc::into_inner(ram.0).ok_or(Error::MemoryInUse)?;
         Ok(Template {
             memory: memory.seal()?,
@@ -200,13 +213,16 @@ impl<W: Write> Machine<W> {
     ) -> Result<Self> {
         const DISK: &str = "disk layer";
         const CHANNEL: &str = "channel";
+        const NETWORK: &str = "network card";
         let Fresh {
             mut layer,
             mut vsock,
+            mut net,
         } = fresh;
         let memory = Ram(Arc::new(template.memory.fork(&host.pages)?));
         let mut bus = Bus::new(memory.clone());
         let mut channel = None;
+        let mut network = None;
         for device in template.devices.iter().cloned() {
             match device {
                 FrozenDevice::Disk(registers, image) => {
@@ -222,12 +238,15 @@ impl<W: Write> Machine<W> {
                         .resume(state)
                         .and_then(|vsock| Mmio::restore(vsock, registers, &memory))
                         .map_err(in_device("vsock"))?;
-                    channel = Some(Channel::attach(&mut bus, vsock)?);
+                    channel = Some(Served::attach(&mut bus, vsock, Device::Channel)?);
                 }
-                FrozenDevice::Network(registers, gateway) => {
-                    let net = Mmio::restore(Net::new(gateway), registers, &memory)
-                        .map_err(in_device("network card"))?;
-                    bus.attach(Device::Network(net))?;
+                FrozenDevice::Network(registers, state) => {
+                    let net = net.take().ok_or(Error::PartMismatch(NETWORK))?;
+                    let net = net
+                        .resume(state)
+                        .and_then(|net| Mmio::restore(net, registers, &memory))
+                        .map_err(in_device(Net::NAME))?;
+                    network = Some(Served::attach(&mut bus, net, Device::Network)?);
                 }
             }
         }
@@ -237,6 +256,9 @@ impl<W: Write> Machine<W> {
         if vsock.is_some() {
             return Err(Error::PartMismatch(CHANNEL));
         }
+        if net.is_some() {
+            return Err(Error::PartMismatch(NETWORK));
+        }
         let (vm, mut vcpu) = create(&host.kvm, &memory.0)?;
         vm.restore(&mut vcpu, &template.vm)?;
         Ok(Self {
@@ -245,6 +267,7 @@ impl<W: Write> Machine<W> {
             serial: Serial::restore(console, template.serial.clone()),
             bus,
             channel,
+            net: network,
         })
     }
 
@@ -261,32 +284,55 @@ impl<W: Write> Machine<W> {
             serial,
             bus,
             channel,
+            net,
         } = self;
-        let Some(channel) = channel else {
-            return run_vcpu(vcpu, vm, serial, bus);
-        };
         let stop = AtomicBool::new(false);
-        let kicker = vcpu.kicker();
         let ram = bus.ram().clone();
         thread::scope(|scope| {
-            let (vm, ram, stop, channel) = (&*vm, &ram, &stop, &*channel);
-            let worker = scope.spawn(move || {
-                let result = channel.serve(vm, ram, stop);
-                // Sin canal, la máquina no sirve: que `run` acabe y lo cuente.
-                if result.is_err() {
-                    kicker.kick();
-                }
-                result
-            });
+            let (vm, ram, stop) = (&*vm, &ram, &stop);
+            let channel = channel
+                .as_ref()
+                .map(|channel| attend(scope, channel, vcpu.kicker(), vm, ram, stop));
+            let net = net
+                .as_ref()
+                .map(|net| attend(scope, net, vcpu.kicker(), vm, ram, stop));
             let outcome = run_vcpu(vcpu, vm, serial, bus);
             stop.store(true, Ordering::Release);
-            channel.waker.wake();
-            match worker.join() {
-                Ok(served) => served.and(outcome),
+            let workers = [channel, net].into_iter().flatten();
+            // Se despierta a todos antes de esperar a ninguno.
+            let workers: Vec<_> = workers
+                .map(|(worker, waker)| {
+                    waker.wake();
+                    worker
+                })
+                .collect();
+            let served = workers.into_iter().map(|worker| match worker.join() {
+                Ok(served) => served,
                 Err(panic) => std::panic::resume_unwind(panic),
-            }
+            });
+            served.fold(Ok(()), Result::and).and(outcome)
         })
     }
+}
+
+/// Pone un dispositivo en su hilo. Devuelve también con qué despertarlo.
+fn attend<'scope, D: Outward + Send>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    device: &'scope Served<D>,
+    kicker: Kicker,
+    vm: &'scope Vm,
+    ram: &'scope Ram,
+    stop: &'scope AtomicBool,
+) -> (thread::ScopedJoinHandle<'scope, Result<()>>, &'scope Waker) {
+    let worker = scope.spawn(move || {
+        let result = device.serve(vm, ram, stop);
+        // Sin él, la máquina no sirve: que `run` acabe y lo cuente.
+        if result.is_err() {
+            kicker.kick();
+        }
+        result
+    });
+    (worker, &device.waker)
 }
 
 fn in_device(name: &'static str) -> impl FnOnce(QueueError) -> Error {
