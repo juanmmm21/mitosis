@@ -2,8 +2,9 @@ use crate::MACHINE_COMMAND;
 use crate::console::printable;
 use crate::control::{Control, ControlError, Reply, Request};
 use crate::family::{Family, LimitError, Limits, Need, Place, Refusal, Seat};
+use crate::outside::{Outside, attend};
 use mt_protocol::{Client, ClientError, ENTROPY_SIZE, ProtocolError, Renewal};
-use mt_vm::{BlankLayer, Child, Template, spawn};
+use mt_vm::{BlankLayer, Child, Line, Template, spawn};
 use rustix::process::Signal;
 use rustix::rand::{GetRandomFlags, getrandom};
 use std::fs::File;
@@ -97,6 +98,7 @@ pub struct Supervisor {
     program: PathBuf,
     scratch: PathBuf,
     family: Option<Arc<Family>>,
+    outside: Option<Arc<dyn Outside>>,
 }
 
 /// Una máquina en marcha en otro proceso. Al soltarla se para y se pierde lo que tuviera.
@@ -157,7 +159,18 @@ impl Supervisor {
             program,
             scratch,
             family,
+            outside: None,
         })
+    }
+
+    /// Deja que las máquinas que cree desde ahora se conecten a donde diga `outside`. Sin esto, su red está
+    /// cerrada y no hay ni a quién pedírselo.
+    #[must_use]
+    pub fn reaching(self, outside: Arc<dyn Outside>) -> Self {
+        Self {
+            outside: Some(outside),
+            ..self
+        }
     }
 
     /// El cgroup de sus máquinas, si tienen topes.
@@ -179,6 +192,7 @@ impl Supervisor {
             memory: boot.memory,
             command_line: boot.command_line.to_owned(),
             verbose: boot.verbose,
+            online: self.outside.is_some(),
         };
         let files = [
             kernel.as_fd(),
@@ -208,8 +222,11 @@ impl Supervisor {
         if let Some(layer) = &layer {
             files.extend([layer.writable.as_fd(), layer.read_only.as_fd()]);
         }
-        self.start(&Request::Clone(Box::new(state)), &files, need)?
-            .renewed()
+        let request = Request::Clone {
+            state: Box::new(state),
+            online: self.outside.is_some(),
+        };
+        self.start(&request, &files, need)?.renewed()
     }
 
     fn layer(&self) -> Result<BlankLayer> {
@@ -222,6 +239,14 @@ impl Supervisor {
     }
 
     fn start(&self, request: &Request, files: &[BorrowedFd<'_>], need: Need) -> Result<Running> {
+        let line = match &self.outside {
+            Some(outside) => {
+                let (line, switchboard) = Line::new().map_err(Error::Process)?;
+                attend(switchboard, Arc::clone(outside)).map_err(Error::Process)?;
+                Some(line)
+            }
+            None => None,
+        };
         let (ours, theirs) = UnixStream::pair().map_err(Error::Process)?;
         let control = Control::new(ours).map_err(Error::Process)?;
         let family = self.family.as_ref();
@@ -253,7 +278,11 @@ impl Supervisor {
             process,
             seat,
         };
-        running.send(request, files)?;
+        let line_file = line.as_ref().map(Line::as_fd);
+        let files: Vec<_> = files.iter().copied().chain(line_file).collect();
+        running.send(request, &files)?;
+        // Igual que antes: si la máquina muere, quien atiende sus llamadas lo tiene que notar.
+        drop(line);
         match running.reply(Some(START_LIMIT))? {
             (Reply::Started, _) => Ok(running),
             (other, _) => Err(explain(other)),

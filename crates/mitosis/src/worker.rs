@@ -5,8 +5,8 @@ use crate::console::Console;
 use crate::control::{Control, ControlError, Reply, Request};
 use mt_protocol::GATEWAY_ADDRESS;
 use mt_vm::{
-    BlankLayer, Config, Connector, Fresh, Host, Image, Initramfs, Kicker, Machine, Net, Outcome,
-    Overlay, Template, Vsock,
+    BlankLayer, Config, Connector, Fresh, Host, Image, Initramfs, Kicker, Line, Machine, Net,
+    Outcome, Overlay, Template, Vsock,
 };
 use std::fs::File;
 use std::io::{self, Read};
@@ -25,6 +25,8 @@ enum StartError {
     TooLarge(&'static str),
     #[error("opening the channel with the agent: {0}")]
     Channel(#[source] io::Error),
+    #[error("setting up the network: {0}")]
+    Network(#[source] io::Error),
     #[error("the first request has to create the machine and bring its files")]
     Request,
 }
@@ -93,7 +95,7 @@ fn listen(control: &Control, connector: Option<&Connector>, kicker: &Kicker) {
                 }
             }
             Ok(Some((Request::Freeze, _))) => return kicker.kick(),
-            Ok(Some((Request::Boot { .. } | Request::Clone(_), _))) | Ok(None) | Err(_) => {
+            Ok(Some((Request::Boot { .. } | Request::Clone { .. }, _))) | Ok(None) | Err(_) => {
                 process::exit(0)
             }
         }
@@ -106,11 +108,22 @@ fn start(
     mut files: Vec<OwnedFd>,
     console: Console,
 ) -> Result<Started, StartError> {
+    let online = matches!(
+        request,
+        Request::Boot { online: true, .. } | Request::Clone { online: true, .. }
+    );
+    let line = if online {
+        Some(Line::from(files.pop().ok_or(StartError::Request)?))
+    } else {
+        None
+    };
+    let net = || Net::new(GATEWAY_ADDRESS, line).map_err(StartError::Network);
     match request {
         Request::Boot {
             memory,
             command_line,
             verbose: _,
+            online: _,
         } => {
             let [kernel, init, base, writable, read_only] =
                 <[OwnedFd; 5]>::try_from(files).map_err(|_| StartError::Request)?;
@@ -124,13 +137,13 @@ fn start(
                 memory,
                 disk: Some(disk),
                 vsock: Some(vsock),
-                net: Some(Net::new(GATEWAY_ADDRESS)),
+                net: Some(net()?),
             };
             let machine =
                 Machine::linux(host, config, &kernel, &initramfs, &command_line, console)?;
             Ok((machine, Some(connector)))
         }
-        Request::Clone(state) => {
+        Request::Clone { state, online: _ } => {
             let layer = if state.has_disk() {
                 let read_only = files.pop().ok_or(StartError::Request)?;
                 let writable = files.pop().ok_or(StartError::Request)?;
@@ -139,13 +152,14 @@ fn start(
                 None
             };
             let has_channel = state.has_channel();
+            let net = state.has_network().then(net).transpose()?;
             let template = Template::import(*state, files)?;
             let (vsock, connector) = if has_channel {
                 Some(Vsock::new(AGENT_CHANNEL).map_err(StartError::Channel)?).unzip()
             } else {
                 (None, None)
             };
-            let fresh = Fresh { layer, vsock };
+            let fresh = Fresh { layer, vsock, net };
             let machine = Machine::from_template(host, &template, fresh, console)?;
             Ok((machine, connector))
         }

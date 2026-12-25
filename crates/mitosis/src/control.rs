@@ -33,9 +33,15 @@ pub(crate) enum Request {
         command_line: String,
         /// Sacar la consola por la salida de errores.
         verbose: bool,
+        /// Detrás va un fichero más: la línea por la que pide conexiones.
+        online: bool,
     },
-    /// Con los ficheros de la plantilla y, si tiene disco, los dos de una capa vacía al final.
-    Clone(Box<TemplateState>),
+    /// Con los ficheros de la plantilla y, si tiene disco, los dos de una capa vacía.
+    Clone {
+        state: Box<TemplateState>,
+        /// Como en `Boot`.
+        online: bool,
+    },
     /// Con un socket que hay que conectar al agente.
     Connect,
     Freeze,

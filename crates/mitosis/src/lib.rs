@@ -3,12 +3,14 @@
 mod console;
 mod control;
 mod family;
+mod outside;
 mod supervisor;
 mod worker;
 
 pub use console::Console;
 pub use control::ControlError;
 pub use family::{LimitError, Limits, Place};
+pub use outside::Outside;
 pub use supervisor::{Boot, Error, Running, Supervisor};
 pub use worker::serve as serve_machine;
 
