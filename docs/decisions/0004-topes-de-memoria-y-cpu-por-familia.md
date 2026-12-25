@@ -49,6 +49,12 @@ milisegundos.
 Dos tandas antes y dos después, intercaladas: compilar y probar en un clon, 1,8 s antes y de 1,8 a 1,9 después; clon
 listo, 3,6 y 3,5 ms antes y 3,7 y 3,7 después; arrancar, igual.
 
+## Cuántas vCPU en una carrera
+
+`mitosis race` da cuatro a cada máquina (`--cpus`), o las que tenga el equipo si son menos: de cuatro a ocho ya se gana
+poco. El tope de CPU de la familia no es la suma. Es el número de agentes, o el de vCPU de una máquina si es mayor, más
+una: los agentes pasan casi todo el rato esperando al modelo y pocas veces compilan a la vez.
+
 ## Por qué no un solo grupo
 
 Fue la primera versión, y a veces moría también un clon que no había hecho nada. Desde que el kernel mata a
@@ -84,6 +90,14 @@ Rust 1.95. Una tanda de cada; la memoria es el pico propio del clon, sin caché 
   disco. Preparar la plantilla, 41 s; ocupa 1,2 GiB.
 - **Cambiar `mt-kvm`, que obliga a recompilar casi todo el workspace**, un clon: 4,6 s, 1.055 MiB y 597 de disco.
   Preparar, 99 s; la plantilla ocupa 1,5 GiB.
+
+**Con cuatro vCPU por máquina**, los mismos dos casos, una tanda de cada:
+
+- **El primero**: preparar baja a 14 s (36 con una, medido el mismo rato), y cambiar y probar, a 1,2 s con unos 320 MiB por
+  clon. Con ocho, 10 y 1,1 s.
+- **El segundo**, solo compilar: preparar, 32 s; el cambio, 2,3 s, 1.101 MiB y 677 de disco.
+
+Compilar con más vCPU gasta más memoria a la vez: con 1 GiB de `room`, el segundo caso moría.
 
 Lo que decide cuánto gasta es cuánto se recompila. Un clon nunca necesita más que la RAM de su máquina y algo de
 proceso, así que ese es el valor seguro de `room`.

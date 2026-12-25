@@ -62,6 +62,13 @@ El camino 3.
   temporizador vence de golpe al despertar. La hora de verdad la pone el agente.
 - Se guarda desde el origen de cada interrupción hacia su destino. Un temporizador que salte a mitad
   puede llegar dos veces, nunca perderse.
+- **Con varias vCPU se guardan todas**, también las que Linux no ha encendido, y el clon tiene las mismas. Van detrás de
+  los controladores de interrupciones al guardar, y delante al restaurar.
+- **Todas las vCPU de un clon cuentan la misma hora.** Solo la primera restaura su TSC; las demás se crean después, y KVM
+  las pone a la par al nacer. Si cada una escribiera el suyo, KVM solo los igualaría si pasa menos de un segundo entre uno
+  y otro, y en un equipo cargado puede pasar más.
+- **De cada vCPU se mira primero si está encendida.** Si otra acababa de encenderla, KVM lo aplica en ese momento y le
+  cambia los registros: leídos antes, el clon la dejaba parada y se colgaba. Pasó en la prueba.
 - Al invitado se le oculta la virtualización (SVM y VMX): el estado de una máquina anidada no se
   guarda, y su clon despertaría roto.
 
@@ -140,6 +147,11 @@ cuesta: cuántos caben lo decide lo que escriba cada uno, y eso con compilacione
 ella: el clon está listo igual de pronto (3,2 y 3,3 ms, frente a 3,2 y 3,3) y contesta a su primera orden a
 los 5,3 ms en vez de a los 4,8. Arrancar, congelar y la memoria por clon no cambian más de lo que varían solos.
 Estos tiempos son de otro momento que los de arriba: no valen para compararse con ellos.
+
+**Con cuatro vCPU**, 15 arranques, 60 clones y 10 a la vez, justo después de lo mismo con una (una tanda de cada):
+
+- Clon listo para trabajar: 4,1 ms, frente a 3,8 con una. Arrancar: 43 ms, frente a 40. Congelar, 22 en los dos casos.
+- Un clon parado ocupa 4,0 MiB, frente a 2,5.
 
 ## Consecuencias
 

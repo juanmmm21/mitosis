@@ -53,7 +53,7 @@ envolver uno de ellos. A la vez, tiene que servir de jaula en un PC de escritori
 - **Las interrupciones se lanzan de una en una.** Si un hilo sube una línea que otro aún no ha bajado, no hay flanco y
   el aviso se pierde. Alargando a propósito ese instante, la máquina se colgaba; con el turno puesto, no.
 
-**Sin cubrir**: una máquina con más de una no se puede congelar todavía; se niega. Y solo está probado en AMD.
+También se congelan y se clonan (ADR 0002). **Sin cubrir**: solo está probado en AMD.
 
 En el PC de desarrollo (8 núcleos, 16 hilos), el arranque sin disco pasa de 33 ms con una vCPU a 35 con cuatro y 48 con
 dieciséis (una o dos medidas de cada). Compilar este repositorio con sus pruebas, sin las descargas, 2 GiB de RAM:
