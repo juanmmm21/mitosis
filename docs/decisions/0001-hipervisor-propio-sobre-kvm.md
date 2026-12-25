@@ -31,8 +31,9 @@ envolver uno de ellos. A la vez, tiene que servir de jaula en un PC de escritori
 - **Nada necesita root.** Basta con permiso sobre `/dev/kvm`.
 - **`unsafe` solo en `mt-kvm`** (ioctl, `mmap` y acceso a memoria del invitado), tras una interfaz
   segura. En los demás crates, `forbid`. Ahí viven también, sin ser de KVM, la jaula del proceso de cada
-  máquina (ADR 0003), su creación dentro de un cgroup (ADR 0004) y la única llamada insegura del agente del invitado, resembrar el generador
-  aleatorio: así el `unsafe` sigue en un sitio.
+  máquina (ADR 0003), su creación dentro de un cgroup (ADR 0004), la búsqueda de nombres del supervisor y la
+  única llamada insegura del agente del invitado, resembrar el generador aleatorio: así el `unsafe` sigue en
+  un sitio.
 
 ## Fuera de alcance
 

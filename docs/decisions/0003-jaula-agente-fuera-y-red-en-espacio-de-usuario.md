@@ -109,6 +109,29 @@ En el PC de desarrollo, con el otro extremo en el mismo equipo, dos tandas: 640 
 red. Clon listo, primera respuesta y memoria por clon no cambian más de lo que varían solos (dos tandas antes
 y dos después, intercaladas).
 
+## Los nombres
+
+- **La puerta de enlace hace de servidor de nombres** y el agente la pone en `/etc/resolv.conf` al arrancar, traiga
+  lo que traiga la imagen. Los demás servidores, por UDP o por TCP, siguen cerrados como cualquier otro sitio.
+- **Quien busca es el supervisor**, con la configuración del equipo, y quien decide es `Outside`. La máquina manda
+  el nombre por la misma línea que las conexiones. Lo que sale es solo el nombre, ya comprobado, nunca el mensaje
+  del invitado.
+- **Preguntar también es salir**: el nombre llega a los servidores de su dueño y puede llevar datos dentro. Una
+  máquina cerrada no pregunta nada, y a quien no deba salir se le contesta sin buscar.
+- **«No se puede» se dice como «no existe».** El código de rechazo de DNS sería más exacto, pero según su código
+  fuente la biblioteca de Alpine no lo toma por respuesta y sigue esperando. Si fuera falla la búsqueda, sí se
+  dice que es pasajero.
+- **IPv6 no hay, pero su pregunta comparte respuesta con la de IPv4**: Linux hace las dos, y si a una se le
+  contesta que el nombre existe se pierde el motivo de la otra.
+- **Al congelar viajan las preguntas a medias**, no las respuestas: cada clon las hace de nuevo a su supervisor. Así
+  nadie espera los cinco segundos que se tarda en repetir, y un clon cerrado no hereda nada.
+- **Llegan direcciones de verdad**, no inventadas, así que la conexión llega al supervisor como una dirección. Que un
+  nombre esté permitido no abre nada por sí solo: eso lo sigue decidiendo la dirección final.
+- Topes: 64 preguntas a la vez, 8 direcciones por nombre y 16 trabajos por máquina entre nombres y conexiones.
+
+Comprobado con internet de verdad en Debian y en Alpine, en una máquina y en un clon suyo: nombres que existen, que
+no existen y sin IPv4, y descargas desde los dos.
+
 ## Elegir ganador
 
 1. Se prepara una plantilla con el repo, las dependencias y la compilación en caliente.
