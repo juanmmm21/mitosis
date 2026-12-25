@@ -53,3 +53,20 @@ jobs:
           echo "XDG_RUNTIME_DIR=/run/user/$UID" >> "$GITHUB_ENV"
           timeout 30 sh -c "until [ -S /run/user/$UID/systemd/private ]; do sleep 0.2; done"
       - run: JOBS=$(nproc) scripts/kvm-test.sh
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo fmt --check
+        working-directory: fuzz
+      - run: cargo clippy --locked -- -D warnings
+        working-directory: fuzz
+      - run: scripts/fuzz.sh 45
