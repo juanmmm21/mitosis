@@ -13,6 +13,7 @@ mod patch;
 mod project;
 mod supervisor;
 mod tools;
+mod trial;
 mod worker;
 
 pub use agent::{Agent, AgentError, Report};
@@ -23,9 +24,10 @@ pub use family::{LimitError, Limits, Place};
 pub use mcp::serve as serve_tools;
 pub use outside::{Lookup, Name, Outside, look_up};
 pub use patch::Patch;
-pub use project::{PROJECT_DIRECTORY, Prepared, Project, ProjectError, Recipe, try_out};
+pub use project::{Ending, PROJECT_DIRECTORY, Prepared, Project, ProjectError, Recipe, try_out};
 pub use supervisor::{Boot, Error, Running, Supervisor};
 pub use tools::Toolbox;
+pub use trial::{Trial, try_patch};
 pub use worker::serve as serve_machine;
 
 use mt_protocol::{AGENT_PORT, READY_PORT};
