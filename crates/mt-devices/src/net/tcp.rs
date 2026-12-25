@@ -1109,7 +1109,9 @@ mod tests {
                 result.map(|_| all)
             });
             let mut window = BUFFER_SIZE;
-            for _ in 0..100_000 {
+            // Por reloj y no por vueltas: el otro extremo es un hilo, y puede tardar en tocarle.
+            let limit = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < limit {
                 if bench.is_empty() {
                     break;
                 }
