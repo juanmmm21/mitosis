@@ -25,9 +25,22 @@ pub fn read(mut stream: impl Write, path: &[u8]) -> Result<(), RequestError> {
     }
 }
 
+/// Los de un fichero nuevo si nadie dice otra cosa.
+const NEW_FILE_MODE: u32 = 0o644;
+
 /// Escribe en un fichero aparte y lo pone en su sitio al final: un envío cortado no deja medio.
-pub fn write(mut stream: impl Read + Write, path: &[u8], mode: u32) -> Result<(), RequestError> {
+pub fn write(
+    mut stream: impl Read + Write,
+    path: &[u8],
+    mode: Option<u32>,
+) -> Result<(), RequestError> {
     let path = Path::new(OsStr::from_bytes(path));
+    // Por un enlace se escribe en el fichero al que lleva; si no, se cambiaría el enlace por un fichero.
+    let target = fs::canonicalize(path);
+    let path = target.as_deref().unwrap_or(path);
+    let mode = mode.unwrap_or_else(|| {
+        fs::metadata(path).map_or(NEW_FILE_MODE, |metadata| metadata.permissions().mode())
+    });
     let refused = |error: &io::Error| RequestError::refused(&path.display().to_string(), error);
     let temporary = temporary_name(path)
         .ok_or_else(|| RequestError::Refused(format!("{}: not a file name", path.display())))?;
@@ -87,12 +100,16 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     fn send(messages: &[ToGuest], path: &Path) -> Result<(), RequestError> {
+        send_with(messages, path, Some(0o750))
+    }
+
+    fn send_with(messages: &[ToGuest], path: &Path, mode: Option<u32>) -> Result<(), RequestError> {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
         for message in messages {
             write_message(&mut theirs, message).unwrap();
         }
         theirs.shutdown(std::net::Shutdown::Write).unwrap();
-        write(ours, path.as_os_str().as_bytes(), 0o750)
+        write(ours, path.as_os_str().as_bytes(), mode)
     }
 
     #[test]
@@ -114,6 +131,22 @@ mod tests {
         let mut input = &raw[..];
         let data = read_message::<FromGuest>(&mut input).unwrap();
         assert_eq!(data, Some(FromGuest::Data(b"whole".to_vec())));
+    }
+
+    #[test]
+    fn rewriting_keeps_the_permissions_and_the_links() {
+        let folder = tempfile::tempdir().unwrap();
+        let (script, link) = (folder.path().join("script"), folder.path().join("link"));
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let contents = |text: &str| [ToGuest::Input(text.into()), ToGuest::InputEnd];
+        send_with(&contents("one"), &script, None).unwrap();
+        assert_eq!(mode(&script), NEW_FILE_MODE);
+        fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("script", &link).unwrap();
+        send_with(&contents("two"), &link, None).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read(&script).unwrap(), b"two");
+        assert_eq!(mode(&script), 0o755);
     }
 
     #[test]

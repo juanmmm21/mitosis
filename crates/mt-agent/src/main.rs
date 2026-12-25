@@ -7,6 +7,7 @@ mod files;
 mod identity;
 mod network;
 mod run;
+mod search;
 mod server;
 mod system;
 

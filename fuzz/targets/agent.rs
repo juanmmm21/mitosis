@@ -2,7 +2,7 @@
 //! Lo que contesta el agente, leído por quien le ha pedido algo desde fuera de la jaula.
 
 use libfuzzer_sys::fuzz_target;
-use mt_protocol::{Client, ClientError, Command, ENTROPY_SIZE, Output, Renewal};
+use mt_protocol::{Client, ClientError, Command, ENTROPY_SIZE, Output, Renewal, Search};
 use std::io::Write;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -20,7 +20,7 @@ fuzz_target!(|input: (u8, &[u8])| {
 
     let client = Client::new(ours);
     let mut received = Vec::new();
-    let result = match request % 4 {
+    let result = match request % 5 {
         0 => client
             .run(Command::default(), None, |output| {
                 let (Output::Stdout(data) | Output::Stderr(data)) = output;
@@ -30,7 +30,10 @@ fuzz_target!(|input: (u8, &[u8])| {
         1 => client.read_file(b"/file", &mut received).map(|size| {
             assert_eq!(size, received.len() as u64);
         }),
-        2 => client.write_file(b"/file", 0o644, &b"contents"[..]),
+        2 => client.write_file(b"/file", None, &b"contents"[..]),
+        3 => client.search(Search::default(), &mut received).map(|size| {
+            assert_eq!(size, received.len() as u64);
+        }),
         _ => {
             let renewal = Renewal {
                 entropy: [0; ENTROPY_SIZE],

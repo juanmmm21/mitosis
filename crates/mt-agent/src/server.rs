@@ -1,4 +1,4 @@
-use crate::{files, identity, run};
+use crate::{files, identity, run, search};
 use mt_protocol::{AGENT_PORT, FromGuest, ProtocolError, READY_PORT, ToGuest};
 use mt_protocol::{read_message, write_message};
 use std::convert::Infallible;
@@ -59,6 +59,7 @@ fn answer(mut stream: &VsockStream) -> Result<(), ProtocolError> {
         Some(ToGuest::Run(command)) => run::run(stream, &command),
         Some(ToGuest::ReadFile { path }) => files::read(stream, &path),
         Some(ToGuest::WriteFile { path, mode }) => files::write(stream, &path, mode),
+        Some(ToGuest::Search(request)) => search::search(stream, &request),
         Some(ToGuest::Renew(renewal)) => match identity::renew(&renewal) {
             Ok(()) => write_message(&mut stream, &FromGuest::Done).map_err(Into::into),
             Err(error) => Err(RequestError::Refused(error.to_string())),

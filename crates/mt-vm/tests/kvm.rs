@@ -349,7 +349,9 @@ fn files_go_in_and_come_out() {
 
     let contents: Vec<u8> = (0..3_000_000u32).map(|n| (n / 11) as u8).collect();
     let target = b"/srv/new/folder/data";
-    client().write_file(target, 0o640, &contents[..]).unwrap();
+    client()
+        .write_file(target, Some(0o640), &contents[..])
+        .unwrap();
     let mut back = Vec::new();
     let size = client().read_file(target, &mut back).unwrap();
     assert_eq!(size, contents.len() as u64);

@@ -34,6 +34,17 @@ impl fmt::Debug for Renewal {
     }
 }
 
+/// Qué buscar en los ficheros del invitado.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Search {
+    /// Expresión regular, que se mira línea a línea.
+    pub pattern: String,
+    /// Fichero, o carpeta que se recorre entera.
+    pub path: Vec<u8>,
+    /// Solo los ficheros con este nombre, que admite `*` y `?`; vacío, todos.
+    pub name: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToGuest {
     /// Ejecutar. Después van [`ToGuest::Input`] y [`ToGuest::InputEnd`]. Si se corta la conexión, el
@@ -48,8 +59,12 @@ pub enum ToGuest {
     /// Escribir un fichero con lo que venga en [`ToGuest::Input`] hasta [`ToGuest::InputEnd`].
     WriteFile {
         path: Vec<u8>,
-        mode: u32,
+        /// Sin él, los permisos que ya tuviera, o los normales si es nuevo.
+        mode: Option<u32>,
     },
+    /// Buscar en ficheros: cada línea que coincide llega como `ruta:número:texto` en trozos de
+    /// [`FromGuest::Data`], y acaba con [`FromGuest::Done`].
+    Search(Search),
     /// Dejar de ser igual que los demás clones: azar, hora e identidad nuevos. Se contesta con
     /// [`FromGuest::Done`] cuando ya está hecho.
     Renew(Renewal),
@@ -92,7 +107,8 @@ impl Message for ToGuest {
             }
             Self::WriteFile { path, mode } => {
                 put_bytes(out, path);
-                out.extend_from_slice(&mode.to_le_bytes());
+                out.push(u8::from(mode.is_some()));
+                out.extend_from_slice(&mode.unwrap_or_default().to_le_bytes());
                 5
             }
             Self::Renew(Renewal { entropy, time }) => {
@@ -100,6 +116,16 @@ impl Message for ToGuest {
                 out.extend_from_slice(&time.as_secs().to_le_bytes());
                 out.extend_from_slice(&time.subsec_nanos().to_le_bytes());
                 6
+            }
+            Self::Search(Search {
+                pattern,
+                path,
+                name,
+            }) => {
+                put_bytes(out, pattern.as_bytes());
+                put_bytes(out, path);
+                put_bytes(out, name.as_bytes());
+                7
             }
         }
     }
@@ -118,7 +144,11 @@ impl Message for ToGuest {
             },
             5 => Self::WriteFile {
                 path: contents.bytes()?,
-                mode: contents.u32()?,
+                mode: match (contents.array()?, contents.u32()?) {
+                    ([0], 0) => None,
+                    ([1], mode) => Some(mode),
+                    _ => return Err(ProtocolError::Malformed),
+                },
             },
             6 => Self::Renew(Renewal {
                 entropy: contents.array()?,
@@ -131,6 +161,11 @@ impl Message for ToGuest {
                     }
                     Duration::new(seconds, nanoseconds)
                 },
+            }),
+            7 => Self::Search(Search {
+                pattern: contents.text()?,
+                path: contents.bytes()?,
+                name: contents.text()?,
             }),
             _ => return Err(ProtocolError::UnknownType(kind)),
         })
@@ -210,7 +245,15 @@ mod tests {
             bytes().prop_map(ToGuest::Input),
             Just(ToGuest::InputEnd),
             bytes().prop_map(|path| ToGuest::ReadFile { path }),
-            (bytes(), any::<u32>()).prop_map(|(path, mode)| ToGuest::WriteFile { path, mode }),
+            (bytes(), any::<Option<u32>>())
+                .prop_map(|(path, mode)| ToGuest::WriteFile { path, mode }),
+            (".*", bytes(), ".*").prop_map(|(pattern, path, name)| {
+                ToGuest::Search(Search {
+                    pattern,
+                    path,
+                    name,
+                })
+            }),
             (
                 prop::array::uniform::<_, ENTROPY_SIZE>(any::<u8>()),
                 any::<u64>(),

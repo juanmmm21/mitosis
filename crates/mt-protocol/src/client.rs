@@ -1,5 +1,5 @@
 use crate::CHUNK_SIZE;
-use crate::message::{Command, ExitStatus, FromGuest, Renewal, ToGuest};
+use crate::message::{Command, ExitStatus, FromGuest, Renewal, Search, ToGuest};
 use crate::wire::{ProtocolError, read_message, write_message};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -82,6 +82,17 @@ impl Client {
     pub fn read_file(mut self, path: &[u8], output: &mut impl Write) -> Result<u64, ClientError> {
         let path = path.to_vec();
         write_message(&mut self.stream, &ToGuest::ReadFile { path })?;
+        self.collect(output)
+    }
+
+    /// Copia a `output` las líneas que coinciden, como `ruta:número:texto`, y devuelve cuánto ocupan. Quien
+    /// llama pone el tope.
+    pub fn search(mut self, search: Search, output: &mut impl Write) -> Result<u64, ClientError> {
+        write_message(&mut self.stream, &ToGuest::Search(search))?;
+        self.collect(output)
+    }
+
+    fn collect(&mut self, output: &mut impl Write) -> Result<u64, ClientError> {
         let mut size = 0;
         loop {
             match self.next()? {
@@ -95,11 +106,12 @@ impl Client {
         }
     }
 
-    /// Crea o sustituye un fichero del invitado, con las carpetas que falten.
+    /// Crea o sustituye un fichero del invitado, con las carpetas que falten. Sin `mode` conserva los
+    /// permisos que tuviera.
     pub fn write_file(
         mut self,
         path: &[u8],
-        mode: u32,
+        mode: Option<u32>,
         input: impl Read,
     ) -> Result<(), ClientError> {
         let path = path.to_vec();

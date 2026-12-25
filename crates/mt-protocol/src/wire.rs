@@ -90,6 +90,10 @@ impl Contents<'_> {
         Ok(value.to_vec())
     }
 
+    pub(crate) fn text(&mut self) -> Result<String, ProtocolError> {
+        String::from_utf8(self.bytes()?).map_err(|_| ProtocolError::Malformed)
+    }
+
     pub(crate) fn rest(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.0).to_vec()
     }

@@ -10,7 +10,7 @@ mod wire;
 use std::net::Ipv4Addr;
 
 pub use client::{Client, ClientError, Output};
-pub use message::{Command, ENTROPY_SIZE, ExitStatus, FromGuest, Renewal, ToGuest};
+pub use message::{Command, ENTROPY_SIZE, ExitStatus, FromGuest, Renewal, Search, ToGuest};
 pub use wire::{MAX_MESSAGE, ProtocolError, read_message, write_message};
 
 /// Puerto del invitado donde escucha el agente.

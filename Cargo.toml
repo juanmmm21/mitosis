@@ -17,6 +17,8 @@ mt-devices = { path = "crates/mt-devices" }
 mt-protocol = { path = "crates/mt-protocol" }
 mt-vm = { path = "crates/mt-vm" }
 libc = "0.2"
+regex-lite = "0.1"
+serde_json = "1"
 rustix = { version = "1", features = ["event", "fs", "mount", "net", "param", "process", "rand", "system", "termios", "time"] }
 thiserror = "2"
 serde = { version = "1.0.230", features = ["derive"] }
