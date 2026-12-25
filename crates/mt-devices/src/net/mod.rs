@@ -1,7 +1,10 @@
 //! virtio-net sin nada del anfitrión detrás: al otro lado del cable solo está [`Gateway`] (ADR 0003).
 
+mod datagram;
+mod dns;
 mod gateway;
 mod line;
+mod name;
 mod packet;
 mod segment;
 mod tcp;
@@ -9,8 +12,10 @@ mod tcp;
 use crate::ram::GuestRam;
 use crate::virtio::{Queue, QueueError, VirtioDevice};
 use crate::waker::{Interest, Outward, Waker};
+use dns::Query;
 use gateway::Gateway;
-pub use line::{Call, Line, Switchboard};
+pub use line::{Call, Line, Request, Switchboard};
+pub use name::{Lookup, Name};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io;
@@ -48,15 +53,16 @@ pub struct Net {
 }
 
 /// Lo que tiene que saber otra [`Net`] para seguir con el mismo invitado: las conexiones que tiene por
-/// abiertas y ya no lo están, porque los sockets son de este proceso.
+/// abiertas y ya no lo están, porque los sockets son de este proceso, y las preguntas sin contestar.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NetState {
     cuts: Vec<Cut>,
+    queries: Vec<Query>,
 }
 
 impl Net {
     /// `gateway` es la dirección por la que el invitado sale a todas partes, y `line`, a quién se le piden
-    /// las conexiones.
+    /// las conexiones y los nombres.
     pub fn new(gateway: Ipv4Addr, line: Option<Line>) -> io::Result<Self> {
         Ok(Self {
             waker: Waker::new()?,
@@ -67,14 +73,12 @@ impl Net {
 
     #[must_use]
     pub fn save(&self) -> NetState {
-        NetState {
-            cuts: self.gateway.tcp.save(),
-        }
+        self.gateway.save()
     }
 
     /// Sigue donde lo dejó otra. Hay que llamarla antes de ponerla en marcha.
     pub fn resume(mut self, state: NetState) -> Result<Self, QueueError> {
-        if self.gateway.tcp.resume(state.cuts) {
+        if self.gateway.resume(state) {
             Ok(self)
         } else {
             Err(QueueError::ForeignState)
@@ -153,14 +157,14 @@ impl Outward for Net {
         };
         let now = Instant::now();
         let mut interrupt = self.receive(tx, ram)?;
-        self.gateway.tcp.advance(now);
+        self.gateway.advance(now);
         let (delivered, more) = self.deliver(rx, ram, now)?;
         interrupt |= delivered;
         // Alguna solo esperaba a mandar la última confirmación.
-        self.gateway.tcp.sweep();
+        self.gateway.sweep();
 
         let mut interest = Interest::now(more || tx.pending(ram)? > 0);
-        self.gateway.tcp.watch(&mut interest);
+        self.gateway.watch(&mut interest);
         Ok((interrupt, interest))
     }
 }
@@ -202,7 +206,7 @@ impl VirtioDevice for Net {
 
     fn reset(&mut self) {
         self.waiting.clear();
-        self.gateway.tcp.reset();
+        self.gateway.reset();
     }
 }
 

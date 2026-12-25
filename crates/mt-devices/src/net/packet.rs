@@ -3,6 +3,7 @@
 pub(super) const IPV4_HEADER: usize = 20;
 pub(super) const PROTOCOL_ICMP: u8 = 1;
 pub(super) const PROTOCOL_TCP: u8 = 6;
+pub(super) const PROTOCOL_UDP: u8 = 17;
 const DO_NOT_FRAGMENT: u8 = 0x40;
 const TIME_TO_LIVE: u8 = 64;
 

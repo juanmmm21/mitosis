@@ -4,7 +4,7 @@
 //! Entre los dos solo hay memoria, así que no hay red que cuidar: ni control de congestión ni nada
 //! opcional. El invitado sí puede tirar lo que le llega, por falta de sitio, y por eso se repite.
 
-use super::line::Line;
+use super::line::{Operator, Request};
 use super::segment::{ACK, FIN, Flow, PSH, RST, Reply, SYN, Segment};
 use crate::waker::{Interest, Source};
 use rustix::event::PollFlags;
@@ -391,11 +391,6 @@ fn is_passing(error: &io::Error) -> bool {
 /// Todas las conexiones del invitado.
 #[derive(Debug)]
 pub(super) struct Tcp {
-    /// Sin línea no hay con quién conectar.
-    line: Option<Arc<Line>>,
-    next_call: u32,
-    /// Llamadas sin contestar, aunque ya no interesen.
-    unanswered: usize,
     pending: BTreeMap<Flow, Pending>,
     connections: BTreeMap<Flow, Connection>,
     cuts: VecDeque<Cut>,
@@ -405,12 +400,9 @@ pub(super) struct Tcp {
 }
 
 impl Tcp {
-    pub fn new(line: Option<Line>) -> Self {
+    pub fn new() -> Self {
         let nobody = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
         Self {
-            line: line.map(Arc::new),
-            next_call: 0,
-            unanswered: 0,
             pending: BTreeMap::new(),
             connections: BTreeMap::new(),
             cuts: VecDeque::new(),
@@ -454,10 +446,10 @@ impl Tcp {
     }
 
     /// Atiende un segmento. `false` si no es de ninguna conexión ni puede abrir una.
-    pub fn receive(&mut self, segment: &Segment<'_>) -> bool {
+    pub fn receive(&mut self, segment: &Segment<'_>, operator: &mut Operator) -> bool {
         let flow = segment.flow;
         if segment.flags & (SYN | ACK | RST | FIN) == SYN {
-            return self.open(segment);
+            return self.open(segment, operator);
         }
         if segment.has(RST) {
             // Al soltar el socket, el corte llega también fuera.
@@ -471,7 +463,7 @@ impl Tcp {
         self.pending.contains_key(&flow)
     }
 
-    fn open(&mut self, segment: &Segment<'_>) -> bool {
+    fn open(&mut self, segment: &Segment<'_>, operator: &mut Operator) -> bool {
         let flow = segment.flow;
         let received = segment.sequence.wrapping_add(1);
         let pending = self.pending.get(&flow).map(|pending| pending.received);
@@ -486,15 +478,12 @@ impl Tcp {
         self.connections.remove(&flow);
 
         let count = self.pending.len() + self.connections.len() + self.cuts.len();
-        let Some(line) = self.line.as_ref().filter(|_| count < MAX_CONNECTIONS) else {
-            return false;
-        };
-        let id = self.next_call;
-        if line.call(id, flow.remote).is_err() {
+        if count >= MAX_CONNECTIONS {
             return false;
         }
-        self.next_call = id.wrapping_add(1);
-        self.unanswered += 1;
+        let Some(id) = operator.call(&Request::Connect(flow.remote)) else {
+            return false;
+        };
         let max_segment = segment.max_segment().unwrap_or(DEFAULT_SEGMENT);
         let pending = Pending {
             id,
@@ -508,7 +497,6 @@ impl Tcp {
 
     /// Mueve todo lo que se pueda mover sin esperar.
     pub fn advance(&mut self, now: Instant) {
-        self.collect_answers();
         for connection in self.connections.values_mut() {
             connection.check_timer(now);
             connection.flush();
@@ -517,44 +505,32 @@ impl Tcp {
         self.sweep();
     }
 
-    fn collect_answers(&mut self) {
-        while self.unanswered > 0 {
-            let Some(line) = &self.line else { return };
-            let answer = match line.answer() {
-                Ok(Some(answer)) => answer,
-                Ok(None) => return,
-                Err(_) => {
-                    // Fuera ya no hay nadie, ni para estas ni para las que vengan.
-                    self.line = None;
-                    self.unanswered = 0;
-                    while let Some((flow, pending)) = self.pending.pop_first() {
-                        self.cuts.push_back(pending.cut(flow));
-                    }
-                    return;
-                }
-            };
-            self.unanswered -= 1;
-            let mut pending = self.pending.iter();
-            let flow = pending.find(|(_, pending)| pending.id == answer.id);
-            // Puede que el invitado ya no la quiera.
-            let Some(flow) = flow.map(|(flow, _)| *flow) else {
-                continue;
-            };
-            let Some(pending) = self.pending.remove(&flow) else {
-                continue;
-            };
-            // Nadie más que nosotros habla con el invitado, así que no hace falta que sea impredecible.
-            let sequence = self.next_sequence;
-            self.next_sequence = sequence.wrapping_add(1 << 20);
-            let connection = answer
-                .stream
-                .and_then(|stream| Connection::new(stream, &pending, sequence).ok());
-            match connection {
-                Some(connection) => {
-                    self.connections.insert(flow, connection);
-                }
-                None => self.cuts.push_back(pending.cut(flow)),
+    /// La contestación a la llamada `id`.
+    pub fn connected(&mut self, id: u32, stream: Option<TcpStream>) {
+        let mut pending = self.pending.iter();
+        let flow = pending.find(|(_, pending)| pending.id == id);
+        // Puede que el invitado ya no la quiera.
+        let Some(flow) = flow.map(|(flow, _)| *flow) else {
+            return;
+        };
+        let Some(pending) = self.pending.remove(&flow) else {
+            return;
+        };
+        // Nadie más que nosotros habla con el invitado, así que no hace falta que sea impredecible.
+        let sequence = self.next_sequence;
+        self.next_sequence = sequence.wrapping_add(1 << 20);
+        match stream.and_then(|stream| Connection::new(stream, &pending, sequence).ok()) {
+            Some(connection) => {
+                self.connections.insert(flow, connection);
             }
+            None => self.cuts.push_back(pending.cut(flow)),
+        }
+    }
+
+    /// Las llamadas pendientes ya no las contestará nadie.
+    pub fn abandon(&mut self) {
+        while let Some((flow, pending)) = self.pending.pop_first() {
+            self.cuts.push_back(pending.cut(flow));
         }
     }
 
@@ -595,9 +571,6 @@ impl Tcp {
     }
 
     pub fn watch(&self, interest: &mut Interest) {
-        if let Some(line) = self.line.as_ref().filter(|_| self.unanswered > 0) {
-            interest.watch(Arc::clone(line) as Source, PollFlags::IN);
-        }
         for connection in self.connections.values() {
             let mut events = PollFlags::empty();
             if connection.wanted() > 0 {
@@ -620,7 +593,7 @@ impl Tcp {
 
 #[cfg(test)]
 mod tests {
-    use super::super::line::Switchboard;
+    use super::super::line::{HungUp, Line, Reply as Told, Switchboard};
     use super::super::segment::tests::{FLOW, body, segment};
     use super::*;
     use proptest::prelude::*;
@@ -666,6 +639,7 @@ mod tests {
 
     struct Bench {
         tcp: Tcp,
+        operator: Operator,
         switchboard: Switchboard,
         now: Instant,
     }
@@ -674,13 +648,32 @@ mod tests {
         fn new() -> Self {
             let (line, switchboard) = Line::new().unwrap();
             Self {
-                tcp: Tcp::new(Some(line)),
+                tcp: Tcp::new(),
+                operator: Operator::new(Some(line)),
                 switchboard,
                 now: Instant::now(),
             }
         }
 
+        fn receive(&mut self, segment: &Segment<'_>) -> bool {
+            self.tcp.receive(segment, &mut self.operator)
+        }
+
+        fn collect(&mut self) {
+            loop {
+                match self.operator.answer() {
+                    Ok(None) => return,
+                    Ok(Some(answer)) => match answer.reply {
+                        Told::Connection(stream) => self.tcp.connected(answer.id, stream),
+                        Told::Name(_) => panic!("nobody asked for a name"),
+                    },
+                    Err(HungUp) => self.tcp.abandon(),
+                }
+            }
+        }
+
         fn round(&mut self) -> Vec<Heard> {
+            self.collect();
             self.tcp.advance(self.now);
             let packets = std::iter::from_fn(|| self.tcp.next_packet(self.now));
             let heard = packets.map(|packet| hear(&packet)).collect();
@@ -696,10 +689,7 @@ mod tests {
         }
 
         fn send(&mut self, sequence: u32, acknowledged: u32, flags: u8, data: &[u8]) {
-            assert!(
-                self.tcp
-                    .receive(&segment(FLOW, sequence, acknowledged, flags, data))
-            );
+            assert!(self.receive(&segment(FLOW, sequence, acknowledged, flags, data)));
         }
 
         fn send_with_window(&mut self, sequence: u32, acknowledged: u32, window: u16) {
@@ -707,7 +697,7 @@ mod tests {
                 window,
                 ..segment(FLOW, sequence, acknowledged, ACK, b"")
             };
-            assert!(self.tcp.receive(&segment));
+            assert!(self.receive(&segment));
         }
 
         /// Abre una conexión y devuelve su extremo de fuera y el número por el que va la máquina.
@@ -715,10 +705,10 @@ mod tests {
             self.send(GUEST_START, 0, SYN, b"");
             assert!(self.round().is_empty(), "nobody has answered yet");
             let call = self.switchboard.next_call().unwrap().unwrap();
-            assert_eq!(call.address, FLOW.remote);
+            assert_eq!(call.request, Request::Connect(FLOW.remote));
             let (ours, theirs) = sockets();
             self.switchboard
-                .answer(&call, Some(theirs.as_fd()))
+                .connected(&call, Some(theirs.as_fd()))
                 .unwrap();
             let greeting = self.single();
             assert_eq!((greeting.flags, greeting.acknowledged), (SYN | ACK, OPENED));
@@ -731,6 +721,13 @@ mod tests {
         fn is_empty(&self) -> bool {
             self.tcp.connections.is_empty() && self.tcp.pending.is_empty()
         }
+    }
+
+    /// No espera contestación de nadie.
+    fn is_idle(bench: &Bench) -> bool {
+        let mut interest = Interest::default();
+        bench.operator.watch(&mut interest);
+        interest.is_idle()
     }
 
     fn read(stream: &mut TcpStream, len: usize) -> Vec<u8> {
@@ -773,23 +770,17 @@ mod tests {
         // Repetir la llamada no pide otra.
         bench.send(GUEST_START, 0, SYN, b"");
         let call = bench.switchboard.next_call().unwrap().unwrap();
-        bench.switchboard.answer(&call, None).unwrap();
+        bench.switchboard.connected(&call, None).unwrap();
         let no = bench.single();
         assert_eq!((no.flags, no.acknowledged), (RST | ACK, OPENED));
-        assert!(bench.is_empty() && bench.tcp.unanswered == 0);
+        assert!(bench.is_empty() && is_idle(&bench));
 
         // Y si se va quien decide, las que esperaban se cortan y las siguientes ni se intentan.
         bench.send(GUEST_START, 0, SYN, b"");
-        let Bench {
-            mut tcp,
-            now,
-            switchboard,
-        } = bench;
-        drop(switchboard);
-        tcp.advance(now);
-        assert_eq!(hear(&tcp.next_packet(now).unwrap()).flags, RST | ACK);
-        assert!(!tcp.receive(&segment(FLOW, 7, 0, SYN, b"")));
-        assert!(!Tcp::new(None).receive(&segment(FLOW, 7, 0, SYN, b"")));
+        bench.switchboard = Line::new().unwrap().1;
+        assert_eq!(bench.single().flags, RST | ACK);
+        assert!(bench.operator.is_closed());
+        assert!(!bench.receive(&segment(FLOW, 7, 0, SYN, b"")));
     }
 
     #[test]
@@ -804,12 +795,12 @@ mod tests {
         let (mut ours, theirs) = sockets();
         bench
             .switchboard
-            .answer(&first, Some(theirs.as_fd()))
+            .connected(&first, Some(theirs.as_fd()))
             .unwrap();
         drop(theirs);
         assert!(bench.round().is_empty());
         assert_eq!(ours.read(&mut [0]).unwrap(), 0, "it was left open");
-        bench.switchboard.answer(&second, None).unwrap();
+        bench.switchboard.connected(&second, None).unwrap();
         assert_eq!(bench.single().acknowledged, 6);
     }
 
@@ -1000,8 +991,8 @@ mod tests {
             guest: SocketAddrV4::new(*FLOW.guest.ip(), 9),
             ..FLOW
         };
-        assert!(bench.tcp.receive(&segment(other, 50, 0, SYN, b"")));
-        let mut clone = Tcp::new(None);
+        assert!(bench.receive(&segment(other, 50, 0, SYN, b"")));
+        let mut clone = Tcp::new();
         assert!(clone.resume(bench.tcp.save()));
         assert_eq!(clone.save().len(), 2, "a copy of a copy keeps them");
         let mut cuts: Vec<_> =
@@ -1013,7 +1004,7 @@ mod tests {
         assert_eq!(cuts, expected);
 
         let cut = bench.tcp.save().remove(0);
-        assert!(!Tcp::new(None).resume(vec![cut; MAX_CONNECTIONS + 1]));
+        assert!(!Tcp::new().resume(vec![cut; MAX_CONNECTIONS + 1]));
     }
 
     #[test]
@@ -1025,11 +1016,11 @@ mod tests {
                 guest: SocketAddrV4::new(*FLOW.guest.ip(), port),
                 ..FLOW
             };
-            if bench.tcp.receive(&segment(flow, 0, 0, SYN, b"")) {
+            if bench.receive(&segment(flow, 0, 0, SYN, b"")) {
                 accepted += 1;
                 let call = bench.switchboard.next_call().unwrap().unwrap();
-                bench.switchboard.answer(&call, None).unwrap();
-                bench.tcp.advance(bench.now);
+                bench.switchboard.connected(&call, None).unwrap();
+                bench.collect();
             }
         }
         assert_eq!((accepted, bench.tcp.cuts.len()), (64, 64));
@@ -1129,7 +1120,7 @@ mod tests {
                         ..segment(FLOW, number, peer.expected(), if last { ACK | FIN } else { ACK }, &data)
                     };
                     if !lost() && !bench.is_empty() {
-                        bench.tcp.receive(&segment);
+                        bench.receive(&segment);
                     }
                     at = end;
                     if last || data.is_empty() {
@@ -1176,7 +1167,7 @@ mod tests {
                         &data[..len],
                     )
                 };
-                bench.tcp.receive(&segment);
+                bench.receive(&segment);
                 bench.now += Duration::from_secs(seconds);
                 for heard in bench.round() {
                     prop_assert!(heard.data.len() <= usize::from(MAX_SEGMENT));

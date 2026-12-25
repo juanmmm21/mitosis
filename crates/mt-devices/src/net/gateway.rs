@@ -1,9 +1,12 @@
-use super::line::Line;
-use super::packet::{PROTOCOL_ICMP, PROTOCOL_TCP, Packet, checksum, ipv4};
+use super::datagram::{self, Datagram};
+use super::dns::{self, Dns};
+use super::line::{HungUp, Line, Operator, Reply};
+use super::packet::{PROTOCOL_ICMP, PROTOCOL_TCP, PROTOCOL_UDP, Packet, checksum, ipv4};
 use super::segment::Segment;
 use super::tcp::Tcp;
-use super::{GATEWAY_MAC, GUEST_MAC, Mac};
-use std::net::Ipv4Addr;
+use super::{GATEWAY_MAC, GUEST_MAC, Mac, NetState};
+use crate::waker::Interest;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Instant;
 
 const BROADCAST: Mac = [0xff; 6];
@@ -23,25 +26,83 @@ const ICMP_PROHIBITED: u8 = 13;
 
 /// La puerta de enlace, que es todo lo que hay en la red del invitado.
 ///
-/// Dice dónde está, abre las conexiones TCP que le dejen y rechaza lo demás en nombre de quien sea. Callar también cerraría la red, pero cada
-/// conexión de dentro se quedaría minutos esperando.
+/// Dice dónde está, busca los nombres y abre las conexiones TCP que le dejen, y rechaza lo demás en nombre
+/// de quien sea. Callar también cerraría la red, pero cada conexión de dentro se quedaría minutos
+/// esperando.
 #[derive(Debug)]
 pub(super) struct Gateway {
     address: Ipv4Addr,
-    pub tcp: Tcp,
+    operator: Operator,
+    dns: Dns,
+    tcp: Tcp,
 }
 
 impl Gateway {
     pub fn new(address: Ipv4Addr, line: Option<Line>) -> Self {
         Self {
             address,
-            tcp: Tcp::new(line),
+            operator: Operator::new(line),
+            dns: Dns::new(),
+            tcp: Tcp::new(),
         }
+    }
+
+    pub fn save(&self) -> NetState {
+        NetState {
+            cuts: self.tcp.save(),
+            queries: self.dns.save(),
+        }
+    }
+
+    /// Devuelve `false` si el estado no puede ser de otra como esta.
+    #[must_use]
+    pub fn resume(&mut self, state: NetState) -> bool {
+        self.tcp.resume(state.cuts) && self.dns.resume(state.queries, &mut self.operator)
+    }
+
+    pub fn reset(&mut self) {
+        self.dns.reset();
+        self.tcp.reset();
+    }
+
+    /// Mueve todo lo que se pueda mover sin esperar.
+    pub fn advance(&mut self, now: Instant) {
+        loop {
+            match self.operator.answer() {
+                Ok(None) => break,
+                Ok(Some(answer)) => match answer.reply {
+                    Reply::Connection(stream) => self.tcp.connected(answer.id, stream),
+                    Reply::Name(lookup) => self.dns.resolved(answer.id, &lookup),
+                },
+                Err(HungUp) => {
+                    self.tcp.abandon();
+                    self.dns.abandon();
+                }
+            }
+        }
+        self.tcp.advance(now);
+    }
+
+    /// Retira las conexiones acabadas.
+    pub fn sweep(&mut self) {
+        self.tcp.sweep();
+    }
+
+    pub fn watch(&self, interest: &mut Interest) {
+        self.operator.watch(interest);
+        self.tcp.watch(interest);
+    }
+
+    fn name_server(&self) -> SocketAddrV4 {
+        SocketAddrV4::new(self.address, dns::PORT)
     }
 
     /// La siguiente trama que no contesta a ninguna en concreto.
     pub fn next_frame(&mut self, now: Instant) -> Option<Vec<u8>> {
-        let packet = self.tcp.next_packet(now)?;
+        let packet = match self.dns.next_response() {
+            Some((client, response)) => datagram::seal(self.name_server(), client, &response),
+            None => self.tcp.next_packet(now)?,
+        };
         Some([&GUEST_MAC[..], &GATEWAY_MAC, &KIND_IPV4, &packet].concat())
     }
 
@@ -77,12 +138,20 @@ impl Gateway {
         match packet.protocol {
             PROTOCOL_TCP => {
                 let segment = Segment::parse(packet)?;
-                if self.tcp.receive(&segment) {
+                if self.tcp.receive(&segment, &mut self.operator) {
                     return None;
                 }
                 // Por ICMP no serviría: si llega mientras el programa aún está dentro de `connect`, y aquí
                 // llega así, Linux solo lo apunta y espera a reintentar.
                 segment.refusal()
+            }
+            PROTOCOL_UDP
+                if packet.target == self.address.octets()
+                    && packet.body.get(2..4) == Some(&dns::PORT.to_be_bytes()) =>
+            {
+                let Datagram { guest, data, .. } = Datagram::parse(packet)?;
+                let response = self.dns.receive(guest, data, &mut self.operator)?;
+                Some(datagram::seal(self.name_server(), guest, &response))
             }
             // A un aviso de error no se le contesta con otro.
             PROTOCOL_ICMP if packet.body.first() != Some(&ICMP_ECHO_REQUEST) => None,
@@ -214,6 +283,44 @@ pub(super) mod tests {
             let error = ipv4(GUEST, OUTSIDE, PROTOCOL_ICMP, &message);
             assert_eq!(answer(&frame(&error)), None);
         }
+    }
+
+    #[test]
+    fn names_are_asked_to_the_gateway_and_to_nobody_else() {
+        let ask = |target: [u8; 4], port: u16| {
+            let question = dns::tests::question(1, "crates.io", 1);
+            let server = SocketAddrV4::new(target.into(), port);
+            // Para el invitado, quien manda es él.
+            answer(&frame(&datagram::seal(
+                dns::tests::CLIENT,
+                server,
+                &question,
+            )))
+            .unwrap()
+        };
+        let (source, body) = open(&ask(ADDRESS.octets(), 53), PROTOCOL_UDP);
+        assert_eq!(source, ADDRESS.octets());
+        assert_eq!(body[..4], [0, 53, 0x9c, 0x40]);
+        assert_eq!(body[8 + 3] & 0xf, 3, "the network is closed");
+        for (target, port) in [(OUTSIDE, 53), (ADDRESS.octets(), 54)] {
+            open(&ask(target, port), PROTOCOL_ICMP);
+        }
+    }
+
+    #[test]
+    fn if_whoever_decides_is_gone_the_question_fails() {
+        let (line, switchboard) = Line::new().unwrap();
+        let mut gateway = Gateway::new(ADDRESS, Some(line));
+        let server = gateway.name_server();
+        let question = dns::tests::question(1, "crates.io", 1);
+        let question = frame(&datagram::seal(dns::tests::CLIENT, server, &question));
+        assert_eq!(gateway.answer(&question), None);
+        drop(switchboard);
+        gateway.advance(Instant::now());
+        let response = gateway.next_frame(Instant::now()).unwrap();
+        let (source, body) = open(&response, PROTOCOL_UDP);
+        assert_eq!(source, ADDRESS.octets());
+        assert_eq!(body[8 + 3] & 0xf, 2);
     }
 
     #[test]

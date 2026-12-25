@@ -3,7 +3,7 @@
 // Cada fichero de pruebas compila esto por su cuenta, y no todos lo usan entero.
 #![allow(dead_code)]
 
-use mitosis::{Boot, Limits, Outside, Running, Supervisor};
+use mitosis::{Boot, Limits, Lookup, Name, Outside, Running, Supervisor};
 use mt_protocol::{Client, Command, ExitStatus, Output};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -73,7 +73,7 @@ pub fn shell(machine: &Running, script: &str) -> String {
     text
 }
 
-/// Un sitio inventado que lleva a un servidor de la prueba. Todo lo demás está cerrado.
+/// Un sitio inventado, con su nombre, que lleva a un servidor de la prueba. Todo lo demás está cerrado.
 #[derive(Debug)]
 struct OnlyThis(SocketAddr);
 
@@ -83,6 +83,19 @@ const OPEN: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 80);
 impl Outside for OnlyThis {
     fn route(&self, address: SocketAddrV4) -> Option<SocketAddr> {
         (address == OPEN).then_some(self.0)
+    }
+
+    fn resolve(&self, name: &Name) -> Lookup {
+        match name.as_str() {
+            "open.example" => Lookup::Addresses(vec![*OPEN.ip()]),
+            "empty.example" => Lookup::Addresses(vec![]),
+            "broken.example" => Lookup::Failed,
+            "slow.example" => {
+                thread::sleep(Duration::from_secs(2));
+                Lookup::Addresses(vec![*OPEN.ip()])
+            }
+            _ => Lookup::Unknown,
+        }
     }
 }
 
