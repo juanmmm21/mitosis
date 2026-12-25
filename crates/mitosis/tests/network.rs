@@ -1,13 +1,16 @@
-//! La red cerrada, con máquinas de verdad. `scripts/kvm-test.sh` prepara lo que necesitan.
+//! La red, cerrada y con un solo destino abierto, con máquinas de verdad. `scripts/kvm-test.sh` prepara lo que necesitan.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
-use common::{boot, shell, supervisor};
+use common::{boot, boot_with, reaching, shell, supervisor};
 use mitosis::Running;
-use std::io::ErrorKind;
-use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 /// Todo lo que se intenta tiene que fallar, y deprisa: callar dejaría cada intento esperando minutos.
 fn check_that_it_is_closed(machine: &Running, port: u16) {
@@ -117,5 +120,115 @@ fn traffic_does_not_stop_a_machine_from_freezing() {
              done
              test ! -e /srv/open";
         assert_eq!(shell(&machine, progress), "alive\n");
+    }
+}
+
+/// Devuelve lo que recibe mientras lo recibe, y se despide cuando el otro lo hace.
+fn echo(mut stream: TcpStream) {
+    let mut buffer = [0; 32 << 10];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(count) => {
+                if stream.write_all(&buffer[..count]).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Doce conexiones a la vez que mandan y reciben sin esperarse, y el resto de la red, cerrado.
+fn check_the_open_door(machine: &Running) {
+    let script = r#"
+        head -c 3000000 /dev/urandom > /dev/shm/sent
+        for n in $(seq 12); do
+            timeout 15 perl -MIO::Socket::INET -e '
+                $s = IO::Socket::INET->new(PeerAddr => "203.0.113.7:80") or die "connect: $!";
+                open F, "<", "/dev/shm/sent"; binmode F; binmode $s; binmode STDOUT;
+                if (!fork) { while (sysread F, $b, 65536) { syswrite $s, $b } shutdown $s, 1; exit }
+                while ($n = sysread $s, $b, 65536) { print $b }
+                defined $n or die "read: $!"' | cmp - /dev/shm/sent && echo same &
+        done
+        wait
+        rm /dev/shm/sent"#;
+    assert_eq!(shell(machine, script), "same\n".repeat(12));
+    for address in [
+        "203.0.113.7/81",
+        "203.0.113.8/80",
+        "127.0.0.2/80",
+        "10.0.2.1/80",
+    ] {
+        let call = format!("timeout 5 bash -c 'exec 3<>/dev/tcp/{address}' 2>&1; echo \"code $?\"");
+        let said = shell(machine, &call);
+        assert!(
+            said.contains("Connection refused") && said.ends_with("code 1\n"),
+            "{address}: {said}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn an_open_destination_works_in_a_machine_and_in_its_clones() {
+    let supervisor = reaching(echo);
+    let original = boot_with(&supervisor);
+    check_the_open_door(&original);
+    let template = original.freeze().unwrap();
+    // Con la misma dirección y los mismos puertos, a la vez.
+    let clones = [(); 3].map(|()| supervisor.clone_of(&template).unwrap());
+    thread::scope(|scope| {
+        for clone in &clones {
+            scope.spawn(|| check_the_open_door(clone));
+        }
+    });
+    // El permiso es de quien pone en marcha la máquina: no viaja con la plantilla.
+    let closed = common::supervisor().clone_of(&template).unwrap();
+    let call = "timeout 5 bash -c 'exec 3<>/dev/tcp/203.0.113.7/80' 2>&1; echo \"code $?\"";
+    assert!(shell(&closed, call).contains("Connection refused"));
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn whoever_was_connected_when_it_froze_is_told() {
+    let (sender, ends) = mpsc::channel();
+    let supervisor = reaching(move |mut stream| {
+        stream.write_all(b"hello\n").unwrap();
+        // No vuelve a hablar: solo mira cómo acaba.
+        let mut heard = Vec::new();
+        let end = stream.read_to_end(&mut heard).map_err(|error| error.kind());
+        sender.send((heard, end)).unwrap();
+    });
+    let machine = boot_with(&supervisor);
+    // Lee sin haber dicho nada: si nadie se lo dice, esperaría para siempre.
+    shell(
+        &machine,
+        r#"setsid perl -MIO::Socket::INET -e '
+             $| = 1;
+             $s = IO::Socket::INET->new(PeerAddr => "203.0.113.7:80") or die "connect: $!";
+             print scalar <$s>;
+             print defined sysread($s, $b, 1) ? "closed\n" : "$!\n"' \
+             > /srv/said 2>&1 < /dev/null &
+           until test -s /srv/said; do sleep 0.001; done"#,
+    );
+    let template = machine.freeze().unwrap();
+    // Fuera no lo toman por una despedida: lo que estuviera a medias no parece entero.
+    let (heard, end) = ends.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        (&heard[..], end),
+        (&b""[..], Err(ErrorKind::ConnectionReset))
+    );
+    for _ in 0..2 {
+        let clone = supervisor.clone_of(&template).unwrap();
+        let said = shell(
+            &clone,
+            "for i in $(seq 5000); do
+                 test $(wc -l < /srv/said) -gt 1 && break
+                 sleep 0.001
+             done
+             cat /srv/said
+             timeout 5 bash -c 'read -r line < /dev/tcp/203.0.113.7/80; echo again $line'",
+        );
+        assert_eq!(said, "hello\nConnection reset by peer\nagain hello\n");
     }
 }
