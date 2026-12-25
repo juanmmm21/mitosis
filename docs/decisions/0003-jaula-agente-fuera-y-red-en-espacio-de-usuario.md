@@ -254,7 +254,7 @@ La preparación es una orden de quien usa mitosis, no de un agente: se fía de e
   mandó la máquina no queda nada más que los cambios.
 - Git rechaza las rutas que salen del proyecto, entran en `.git` o pasan por un enlace. Los repositorios anidados los
   rechaza mitosis.
-- Ese git tiene topes de memoria (1 GiB) y de CPU (60 s): unos megas comprimidos pueden ocupar gigas al abrirlos.
+- Ese git tiene topes de memoria (512 MiB) y de CPU (60 s): unos megas comprimidos pueden ocupar gigas al abrirlos.
 - **Tiene que encajar en la versión que se pidió.** Si la preparación cambió un fichero versionado y el agente toca lo
   mismo, puede no encajar, y entonces se rechaza y se dice.
 

@@ -20,7 +20,7 @@ const MAX_REASON: usize = 2000;
 /// Juntar los cambios dentro de la máquina.
 const COLLECT_LIMIT: Duration = Duration::from_secs(60);
 /// Unos megas de parche comprimido pueden ocupar gigas al abrirlos.
-const GIT_MEMORY: u64 = 1 << 30;
+const GIT_MEMORY: u64 = 512 << 20;
 const GIT_SECONDS: u64 = 60;
 const SUBMODULE_MODE: &str = "160000";
 
@@ -394,9 +394,9 @@ mod tests {
         let small = zeros(folder.path(), 1 << 20);
         let patch = project.accept(&small).unwrap().unwrap();
         assert_eq!(patch.to_string(), "1 file, +0 -0");
-        // Medio mega que se abre en más de lo que se le deja.
+        // Más de lo que se le deja, pero menos del giga que git ya rechaza solo en sus versiones nuevas.
         let bomb = String::from_utf8(small).unwrap();
-        let bomb = bomb.replace("literal 1048576", "literal 2147483648");
+        let bomb = bomb.replace("literal 1048576", "literal 805306368");
         let reason = rejected(&project, &bomb);
         assert!(reason.contains("emory"), "{reason}");
     }
