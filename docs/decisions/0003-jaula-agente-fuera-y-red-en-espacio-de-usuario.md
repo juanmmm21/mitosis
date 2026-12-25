@@ -233,6 +233,38 @@ prueba.
 
 La preparación es una orden de quien usa mitosis, no de un agente: se fía de ella, aunque corra en la jaula.
 
+## La carrera
+
+`mitosis race` prepara un proyecto, saca un clon por agente y les da a todos el mismo encargo.
+
+- **El tope de gasto es obligatorio** (`--budget`) y se reparte a partes iguales. Lo hace cumplir Claude Code
+  (`--max-budget-usd`), que mira entre un turno y el siguiente: el último puede pasarse. Es en dólares a precio de API;
+  con una suscripción no se cobra, pero mide el cupo. Por defecto compiten dos.
+- **Antes de gastar nada** se pasan las pruebas en un clon que se tira. Que fallen es normal, porque el encargo puede
+  ser arreglarlas; que la orden no exista o no acabe para la carrera. Y los clones se crean todos antes de que empiece
+  ningún agente: si no caben, no empieza ninguno.
+- **Quien agota su tiempo o su cupo no queda fuera**: lo que haya cambiado se recoge igual.
+- **La receta son opciones**, no un fichero del repositorio. Decide a dónde sale la red y qué se ejecuta, y eso no debe
+  cambiarlo un commit ajeno.
+
+**El parche no es de fiar.** Dentro, el agente puede haber cambiado hasta git. Así que:
+
+- Se admiten 8 MiB como mucho y se aplica en un índice y unos objetos temporales; en el repositorio no se escribe nada.
+- **Lo que se entrega lo escribe el git de este equipo**, comparando ese índice con la versión de partida. De lo que
+  mandó la máquina no queda nada más que los cambios.
+- Git rechaza las rutas que salen del proyecto, entran en `.git` o pasan por un enlace. Los repositorios anidados los
+  rechaza mitosis.
+- Ese git tiene topes de memoria (1 GiB) y de CPU (60 s): unos megas comprimidos pueden ocupar gigas al abrirlos.
+- **Tiene que encajar en la versión que se pidió.** Si la preparación cambió un fichero versionado y el agente toca lo
+  mismo, puede no encajar, y entonces se rechaza y se dice.
+
+**Sin cubrir**: un parche puede crear un enlace a cualquier ruta del equipo donde se aplique, y el texto que añade no
+se limpia. Hay que leerlo antes de usarlo, como el de cualquiera. Si a mitosis lo matan de golpe, Claude Code puede
+seguir un poco más, ya sin máquina.
+
+Probado el 2026-12-25 con dos Haiku y este repositorio: preparar, 25 s; cada agente, 8 y 9 s, y menos de un céntimo
+entre los dos. Los dos parches fueron casi iguales.
+
 ## Elegir ganador
 
 1. Se prepara una plantilla con el repo, las dependencias y la compilación en caliente.
