@@ -51,20 +51,25 @@ static FILES: LazyLock<Files> = LazyLock::new(|| {
     ])
 });
 
-/// Lo que va delante de los dispositivos: a base de ceros se entiende, y así no hay que acertarlo.
-static PREFIX: LazyLock<usize> = LazyLock::new(|| {
-    let is_whole = |len: &usize| {
-        let read =
-            postcard::take_from_bytes::<TemplateState>(&vec![0; *len]).map(|(_, rest)| rest.len());
+/// Lo que va delante de los dispositivos: una vCPU y ceros, que se entienden. Así no hay que acertarlo.
+static PREFIX: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let mut bytes = vec![1];
+    let is_whole = |bytes: &[u8]| {
+        let read = postcard::take_from_bytes::<TemplateState>(bytes).map(|(_, rest)| rest.len());
         read == Ok(0)
     };
-    let len = (1..100_000).find(is_whole).expect("zeros mean nothing");
-    len - 1
+    while !is_whole(&bytes) {
+        assert!(bytes.len() < 100_000, "zeros mean nothing");
+        bytes.push(0);
+    }
+    // El último cero es cuántos dispositivos hay.
+    bytes.pop();
+    bytes
 });
 
 fuzz_target!(|input: (Vec<u8>, &[u8])| {
     let (choices, devices) = input;
-    let bytes = [&vec![0; *PREFIX][..], devices].concat();
+    let bytes = [&PREFIX[..], devices].concat();
     let Ok(state) = postcard::from_bytes::<TemplateState>(&bytes) else {
         return;
     };

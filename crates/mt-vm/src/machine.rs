@@ -38,7 +38,7 @@ impl Host {
 #[derive(Debug)]
 pub struct Config {
     pub memory: u64,
-    /// De 1 a [`MAX_CPUS`](crate::MAX_CPUS). Con más de una, la máquina no se puede congelar.
+    /// De 1 a [`MAX_CPUS`](crate::MAX_CPUS).
     pub cpus: u8,
     /// Aparece en el invitado como `/dev/vda`.
     pub disk: Option<Overlay>,
@@ -251,8 +251,6 @@ impl<W: Write + Send> Machine<W> {
     /// Congela la máquina. Solo vale tras [`Outcome::Interrupted`]. La original no sobrevive: quien
     /// quiera seguir con ella saca un clon, que sigue donde estaba salvo por las conexiones abiertas
     /// con el agente y por la red, que se cierran.
-    ///
-    /// Solo con una vCPU: con más, falla con [`Error::SeveralCpus`].
     pub fn freeze(self) -> Result<Template> {
         let Self {
             vcpus,
@@ -263,26 +261,26 @@ impl<W: Write + Send> Machine<W> {
             channel,
             net,
         } = self;
-        let [vcpu] = <[Vcpu; 1]>::try_from(vcpus).map_err(|_| Error::SeveralCpus)?;
         // Las interrupciones de lo que se acaba aquí forman parte del estado que se guarda después.
         for line in bus.drain()? {
             vm.pulse_irq(line)?;
         }
-        let state = vm.save(&vcpu)?;
+        let (state, vcpu_states) = vm.save(&vcpus)?;
         let (devices, ram) = bus.freeze()?;
         // Todos tienen la memoria a mano, y para sellarla no puede quedar nadie.
-        drop((vcpu, vm, channel, net));
+        drop((vcpus, vm, channel, net));
         let memory = Arc::into_inner(ram.0).ok_or(Error::MemoryInUse)?;
         Ok(Template {
             memory: memory.seal()?,
             vm: state,
+            vcpus: vcpu_states,
             serial: lock(&serial).save(),
             devices,
         })
     }
 
-    /// Pone en marcha una máquina que sigue donde se congeló `template`, sin que el invitado note el
-    /// tiempo que ha pasado.
+    /// Pone en marcha una máquina que sigue donde se congeló `template`, con las mismas vCPU y sin que el
+    /// invitado note el tiempo que ha pasado.
     pub fn from_template(
         host: &Host,
         template: &Template,
@@ -338,11 +336,10 @@ impl<W: Write + Send> Machine<W> {
             return Err(Error::PartMismatch(NETWORK));
         }
         let vm = create(&host.kvm, &memory.0)?;
-        let mut vcpu = vm.create_vcpu(0)?;
-        vm.restore(&mut vcpu, &template.vm)?;
+        let vcpus = vm.restore(&template.vm, &template.vcpus)?;
         Ok(Self {
-            kicker: Kicker::new(std::slice::from_ref(&vcpu)),
-            vcpus: vec![vcpu],
+            kicker: Kicker::new(&vcpus),
+            vcpus,
             vm,
             serial: Mutex::new(Serial::restore(console, template.serial.clone())),
             bus,

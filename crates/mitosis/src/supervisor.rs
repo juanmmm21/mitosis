@@ -82,7 +82,7 @@ pub struct Boot<'a> {
     pub disk: &'a Path,
     /// En bytes.
     pub memory: u64,
-    /// De 1 a [`MAX_CPUS`](mt_vm::MAX_CPUS). Con más de una, la máquina no se puede congelar.
+    /// De 1 a [`MAX_CPUS`](mt_vm::MAX_CPUS). Sus clones tendrán las mismas.
     pub cpus: u8,
     pub command_line: &'a str,
     /// Sacar la consola del invitado por la salida de errores de este proceso.

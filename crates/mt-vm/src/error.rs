@@ -19,8 +19,6 @@ pub enum Error {
     Console(#[source] io::Error),
     #[error("a machine can have from 1 to {MAX_CPUS} CPUs, not {0}")]
     Cpus(u8),
-    #[error("a machine with more than one CPU cannot be frozen")]
-    SeveralCpus,
     #[error("a machine cannot have more than {0} devices")]
     TooManyDevices(usize),
     #[error("the guest misused its {name}: {source}")]

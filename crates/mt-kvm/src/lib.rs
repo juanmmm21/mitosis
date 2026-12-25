@@ -15,7 +15,7 @@ pub use cage::enclose;
 pub use error::{Error, Result};
 pub use memory::{GuestMemory, PAGE_SIZE, PageMap, SealedMemory};
 pub use process::{Child, spawn};
-pub use state::VmState;
+pub use state::{VcpuState, VmState};
 pub use vcpu::{Exit, Kicker, Vcpu};
 pub use vm::{Kvm, Vm};
 

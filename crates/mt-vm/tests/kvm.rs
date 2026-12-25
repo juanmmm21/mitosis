@@ -140,19 +140,8 @@ fn a_kick_before_running_is_not_lost() {
     assert_eq!(machine.run().unwrap(), Outcome::Interrupted);
 }
 
-/// Una máquina de `cpus` vCPU en la que la primera deja `code` en 0x8000, enciende la segunda ahí y se queda
-/// dando vueltas. La segunda empieza en 16 bits.
-fn waking_a_second_cpu(cpus: u8, code: [u8; 8]) -> Machine<Console> {
-    const LAPIC: u32 = 0xfee0_0000;
-    let [low, high] = [0, 4].map(|at| u32::from_le_bytes(*code[at..].first_chunk().unwrap()));
-    let writes = [
-        (0x8000, low),
-        (0x8004, high),
-        (LAPIC + 0xf0, 0x1ff),    // encender el LAPIC propio
-        (LAPIC + 0x310, 1 << 24), // destino: la vCPU 1
-        (LAPIC + 0x300, 0x4500),  // INIT
-        (LAPIC + 0x300, 0x4608),  // STARTUP en la página 8
-    ];
+/// Instrucciones que escriben cada valor en su dirección, por orden.
+fn storing(writes: &[(u32, u32)]) -> Vec<u8> {
     let mut program = Vec::new();
     for (address, value) in writes {
         program.push(0xbb); // mov ebx, dirección
@@ -160,6 +149,22 @@ fn waking_a_second_cpu(cpus: u8, code: [u8; 8]) -> Machine<Console> {
         program.extend([0xc7, 0x03]); // mov dword [rbx], valor
         program.extend(value.to_le_bytes());
     }
+    program
+}
+
+/// Una máquina de `cpus` vCPU en la que la primera deja `code` en 0x8000, enciende la segunda ahí y se queda
+/// dando vueltas. La segunda empieza en 16 bits.
+fn waking_a_second_cpu(cpus: u8, code: [u8; 8]) -> Machine<Console> {
+    const LAPIC: u32 = 0xfee0_0000;
+    let [low, high] = [0, 4].map(|at| u32::from_le_bytes(*code[at..].first_chunk().unwrap()));
+    let mut program = storing(&[
+        (0x8000, low),
+        (0x8004, high),
+        (LAPIC + 0xf0, 0x1ff),    // encender el LAPIC propio
+        (LAPIC + 0x310, 1 << 24), // destino: la vCPU 1
+        (LAPIC + 0x300, 0x4500),  // INIT
+        (LAPIC + 0x300, 0x4608),  // STARTUP en la página 8
+    ]);
     program.extend([0xeb, 0xfe]); // jmp a sí mismo
     let config = Config {
         cpus,
@@ -204,7 +209,103 @@ fn a_machine_with_several_cpus_can_be_interrupted_again_and_again() {
     }
     machine.kicker().kick();
     assert_eq!(machine.run().unwrap(), Outcome::Interrupted);
-    assert!(matches!(machine.freeze(), Err(Error::SeveralCpus)));
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_cpu_that_was_still_off_is_turned_on_in_the_clone() {
+    // mov al, 0xfe; out 0x64, al
+    let mut machine = waking_a_second_cpu(4, [0xb0, 0xfe, 0xe6, 0x64, 0, 0, 0, 0]);
+    // Congelada antes de su primera instrucción, dos veces: tampoco un clon la pierde.
+    for _ in 0..2 {
+        machine.kicker().kick();
+        assert_eq!(machine.run().unwrap(), Outcome::Interrupted);
+        let template = machine.freeze().unwrap();
+        let clone =
+            Machine::from_template(&host(), &template, Fresh::default(), Console::default());
+        machine = clone.unwrap();
+    }
+    let outcome = run(machine, Duration::from_secs(10));
+    assert_eq!(outcome.unwrap(), Outcome::Finished);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn freezing_while_a_cpu_turns_another_on_loses_nothing() {
+    let cut_after = |time: Duration| {
+        let mut machine = waking_a_second_cpu(2, [0xb0, 0xfe, 0xe6, 0x64, 0, 0, 0, 0]);
+        if run_for(&mut machine, time).unwrap() == Outcome::Finished {
+            return;
+        }
+        let template = machine.freeze().unwrap();
+        let clone =
+            Machine::from_template(&host(), &template, Fresh::default(), Console::default());
+        let outcome = run(clone.unwrap(), Duration::from_secs(10));
+        assert_eq!(outcome.unwrap(), Outcome::Finished, "cut after {time:?}");
+    };
+    // El corte cae cada vez un poco más tarde, hasta que la segunda ya ha acabado.
+    thread::scope(|scope| {
+        for first in 0..4 {
+            scope.spawn(move || {
+                let steps = (first..200).step_by(4);
+                steps.map(Duration::from_micros).for_each(cut_after);
+            });
+        }
+    });
+}
+
+/// Con varias vCPU, una puede haber dejado una petición en la cola sin haber llegado a avisar.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn what_was_asked_of_the_disk_is_done_before_freezing() {
+    const DISK: u32 = 0xd000_0000;
+    const QUEUE: u32 = 0x20_0000;
+    const HEADER: u32 = QUEUE + 0x3000;
+    let mut program = storing(&[
+        // Lo que hace un controlador: aceptar virtio 1, configurar la cola y ponerse en marcha.
+        (DISK + 0x24, 1),
+        (DISK + 0x20, 1),
+        (DISK + 0x70, 0xb),
+        (DISK + 0x38, 4),
+        (DISK + 0x80, QUEUE),
+        (DISK + 0x90, QUEUE + 0x1000),
+        (DISK + 0xa0, QUEUE + 0x2000),
+        (DISK + 0x44, 1),
+        (DISK + 0x70, 0xf),
+        // Una operación que no existe: cabecera de 16 bytes y un byte para el resultado.
+        (HEADER, 99),
+        (QUEUE, HEADER),
+        (QUEUE + 8, 16),
+        (QUEUE + 12, 1 | 1 << 16),
+        (QUEUE + 16, HEADER + 0x100),
+        (QUEUE + 24, 1),
+        (QUEUE + 28, 2),
+        // Queda pedida, sin avisar.
+        (QUEUE + 0x1000, 1 << 16),
+    ]);
+    program.extend([
+        0xe4, 0x20, // espera: in al, 0x20: interrupciones que el PIC tiene pendientes
+        0xa8, 0x20, // test al, 1 << 5: la del disco
+        0x74, 0xfa, // jz espera
+        0xb0, 0xfe, 0xe6, 0x64, // mov al, 0xfe; out 0x64, al
+    ]);
+    let base = tempfile::tempfile().unwrap();
+    base.set_len(MIB).unwrap();
+    let config = Config {
+        disk: Some(Overlay::new(Image::new(base).unwrap(), blank()).unwrap()),
+        ..bare_config()
+    };
+    let mut machine = Machine::bare(&host(), config, &program, Console::default()).unwrap();
+    let outcome = run_for(&mut machine, Duration::from_millis(50));
+    assert_eq!(outcome.unwrap(), Outcome::Interrupted);
+    let template = machine.freeze().unwrap();
+    let fresh = Fresh {
+        layer: Some(blank()),
+        ..Fresh::default()
+    };
+    let clone = Machine::from_template(&host(), &template, fresh, Console::default()).unwrap();
+    let outcome = run(clone, Duration::from_secs(5));
+    assert_eq!(outcome.unwrap(), Outcome::Finished);
 }
 
 #[test]
@@ -399,7 +500,7 @@ fn net() -> Net {
 }
 
 /// Una máquina con disco, canal y red; hay que ponerla en marcha para que el agente conteste.
-fn machine_with_agent() -> (Machine<Console>, Connector) {
+fn machine_with_agent(cpus: u8) -> (Machine<Console>, Connector) {
     let base = std::fs::File::open(path("MITOSIS_DISK")).unwrap();
     let disk = Overlay::new(Image::new(base).unwrap(), blank()).unwrap();
     let (vsock, connector) = channel();
@@ -408,7 +509,7 @@ fn machine_with_agent() -> (Machine<Console>, Connector) {
         &host(),
         Config {
             memory: 128 * MIB,
-            cpus: 1,
+            cpus,
             disk: Some(disk),
             vsock: Some(vsock),
             net: Some(net()),
@@ -425,7 +526,7 @@ fn machine_with_agent() -> (Machine<Console>, Connector) {
 #[test]
 #[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
 fn files_go_in_and_come_out() {
-    let (machine, connector) = machine_with_agent();
+    let (machine, connector) = machine_with_agent(1);
     let kicker = machine.kicker();
     let guest = thread::spawn(move || run(machine, Duration::from_secs(15)));
     let client = || Client::new(connector.connect().unwrap());
@@ -559,46 +660,65 @@ fn freeze_during<T: Send + 'static>(
     (work.join().unwrap(), times)
 }
 
-#[test]
-#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
-fn linux_does_not_notice_that_it_is_frozen() {
-    let (machine, connector) = machine_with_agent();
+/// Disco, temporizadores y registros vectoriales en todas las vCPU, desde el arranque y sin parar de congelar.
+fn work_through_freezes(cpus: u8) {
+    let (machine, connector) = machine_with_agent(cpus);
     let line = Line::new(connector);
-    // Disco, temporizadores y registros vectoriales, desde el arranque y sin parar de congelarla. El
-    // trabajo va por su cuenta porque la conexión que lo lanza no sobrevive, y es él quien dice que ha
+    // El trabajo va por su cuenta porque la conexión que lo lanza no sobrevive, y es él quien dice que ha
     // empezado: hasta que tiene su propia sesión, el corte también lo mata.
     let guest = line.clone();
     let work = move || {
-        guest.shell(
-            "setsid sh -c '
-                 mkdir /srv/started || exit 0
-                 exec > /srv/log 2>&1
+        let last = cpus - 1;
+        guest.shell(&format!(
+            "cat > /srv/work <<'END'
+                 exec > /srv/log$1 2>&1
                  for i in $(seq 100); do echo $i; sleep 0.01; done
-                 head -c 30000000 /dev/urandom > /srv/data
-                 sync
+                 head -c 30000000 /dev/urandom > /srv/data$1
+                 sync /srv/data$1
                  echo 3 > /proc/sys/vm/drop_caches
-                 sha256sum < /srv/data > /srv/first
-                 echo 3 > /proc/sys/vm/drop_caches
-                 sha256sum < /srv/data | cmp - /srv/first && echo same
-                 touch /srv/done
+                 sha256sum < /srv/data$1 > /srv/first$1
+                 for round in 1 2 3; do
+                     dd if=/srv/data$1 iflag=direct bs=64k status=none | sha256sum | cmp - /srv/first$1
+                 done && echo same
+                 touch /srv/done$1
+END
+             setsid sh -c '
+                 mkdir /srv/started || exit 0
+                 for cpu in $(seq 0 {last}); do taskset -c $cpu sh /srv/work $cpu & done
              ' > /dev/null 2>&1 < /dev/null &
-             until test -e /srv/started; do sleep 0.001; done",
-        );
-        while guest.shell("test -e /srv/done && echo yes || echo no") == "no\n" {
+             until test -e /srv/started; do sleep 0.001; done"
+        ));
+        let done = format!("ls /srv/done* 2> /dev/null | wc -l | grep -qx {cpus}");
+        while guest.shell(&format!("{done} && echo yes || echo no")) == "no\n" {
             thread::sleep(Duration::from_millis(5));
         }
-        guest.shell("cat /srv/log; dmesg | grep -iE 'error|stall|lockup|hung' || true")
+        guest.shell(&format!(
+            "for cpu in $(seq 0 {last}); do cat /srv/log$cpu; done
+             dmesg | grep -iE 'error|stall|lockup|hung|unstable|skew|backwards' || true"
+        ))
     };
     let (text, times) = freeze_during(machine, &line, Duration::from_millis(40), work);
     let expected: String = (1..=100).map(|n| format!("{n}\n")).collect();
-    assert_eq!(text, expected + "same\n");
+    assert_eq!(text, (expected + "same\n").repeat(cpus.into()));
     assert!(times >= 10, "{times}");
 }
 
 #[test]
 #[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn linux_does_not_notice_that_it_is_frozen() {
+    work_through_freezes(1);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn linux_does_not_notice_it_with_several_cpus_either() {
+    work_through_freezes(4);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
 fn freezing_cuts_open_connections_on_both_sides() {
-    let (mut machine, connector) = machine_with_agent();
+    let (mut machine, connector) = machine_with_agent(1);
     let line = Line::new(connector);
     for _ in 0..10 {
         // Un programa que no acaba solo, cortado mientras manda datos sin parar.
@@ -648,7 +768,7 @@ fn freezing_cuts_open_connections_on_both_sides() {
 #[test]
 #[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
 fn a_clone_needs_the_parts_its_template_had() {
-    let (mut machine, _connector) = machine_with_agent();
+    let (mut machine, _connector) = machine_with_agent(1);
     let outcome = run_for(&mut machine, Duration::from_millis(100));
     assert_eq!(outcome.unwrap(), Outcome::Interrupted);
     let template = machine.freeze().unwrap();
@@ -746,7 +866,7 @@ fn run_while<T: Send>(
 fn clones_running_at_once_share_the_past_but_not_the_present() {
     // En /dev/shm, que solo es memoria, y en el disco.
     const READ: &str = "cat /dev/shm/note /srv/note";
-    let (machine, connector) = machine_with_agent();
+    let (machine, connector) = machine_with_agent(1);
     let (machine, _) = run_while(machine, || {
         try_shell(&connector, "echo past | tee /dev/shm/note > /srv/note").unwrap()
     });

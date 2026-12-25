@@ -69,6 +69,18 @@ fn clones_in_their_own_processes_share_the_past_but_not_the_present() {
     }
 }
 
+const CPUS: u8 = 4;
+
+/// Azar de cada CPU, que en Linux lleva su propio generador, sin que se repita ninguno.
+fn randomness(machine: &Running) -> Vec<String> {
+    let script = "for cpu in $(seq 0 $(($(nproc) - 1))); do
+            taskset -c $cpu od -An -tx1 -N16 /dev/urandom
+        done";
+    let lines: Vec<String> = shell(machine, script).lines().map(Into::into).collect();
+    assert_eq!(lines.len(), usize::from(CPUS), "{lines:?}");
+    lines
+}
+
 /// Azar, identificador de la máquina, el del arranque y nombre, uno por línea.
 fn identity(machine: &Running) -> Vec<String> {
     let script = "od -An -tx1 -N16 /dev/urandom
@@ -97,9 +109,10 @@ fn clock_error(machine: &Running) -> Duration {
 fn every_clone_wakes_up_with_its_own_randomness_time_and_identity() {
     const ASLEEP: Duration = Duration::from_secs(2);
     const TOLERANCE: Duration = Duration::from_millis(500);
-    let original = boot();
+    let original = boot_with_cpus(supervisor(), CPUS);
     let mut seen = vec![identity(&original)];
     assert_eq!(seen[0][3], "mitosis");
+    let mut random = randomness(&original);
     let template = original.freeze().unwrap();
     // Si nadie pusiera la hora, los clones irían atrasados todo esto.
     thread::sleep(ASLEEP);
@@ -111,6 +124,7 @@ fn every_clone_wakes_up_with_its_own_randomness_time_and_identity() {
         let error = clock_error(clone);
         assert!(error < TOLERANCE, "{error:?}");
         seen.push(identity(clone));
+        random.extend(randomness(clone));
     }
     // Un clon de un clon también deja de ser quien era.
     let second = clones.remove(0).freeze().unwrap();
@@ -119,6 +133,9 @@ fn every_clone_wakes_up_with_its_own_randomness_time_and_identity() {
     let error = clock_error(&clone);
     assert!(error < TOLERANCE, "{error:?}");
     seen.push(identity(&clone));
+    random.extend(randomness(&clone));
+    let different: BTreeSet<_> = random.iter().collect();
+    assert_eq!(different.len(), random.len(), "{random:?}");
 
     for part in 0..4 {
         let different: BTreeSet<&str> = seen.iter().map(|lines| &lines[part][..]).collect();
@@ -198,11 +215,12 @@ fn every_thread_of_every_machine_is_caged() {
             }
         }
     };
-    let original = boot();
-    check(&original, 1);
-    let clone = supervisor().clone_of(&original.freeze().unwrap()).unwrap();
-    check(&clone, 1);
-    check(&boot_with_cpus(supervisor(), 4), 4);
+    for cpus in [1, CPUS] {
+        let original = boot_with_cpus(supervisor(), cpus);
+        check(&original, cpus.into());
+        let clone = supervisor().clone_of(&original.freeze().unwrap()).unwrap();
+        check(&clone, cpus.into());
+    }
 }
 
 #[test]

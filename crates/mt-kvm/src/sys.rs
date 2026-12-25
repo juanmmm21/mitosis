@@ -254,6 +254,7 @@ pub(crate) const CAP_IMMEDIATE_EXIT: u64 = 136;
 pub(crate) const CAP_XSAVE2: u64 = 208;
 
 pub(crate) const XSAVE_MIN_SIZE: usize = 4096;
+pub(crate) const MSR_TSC: u32 = 0x10;
 pub(crate) const MSR_TSC_DEADLINE: u32 = 0x6e0;
 pub(crate) const EVENTS_VALID_NMI_PENDING: u32 = 1;
 pub(crate) const IRQCHIP_IDS: [u32; 3] = [0, 1, 2];

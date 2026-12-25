@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{boot, shell, supervisor};
+use common::{boot_with_cpus, shell, supervisor};
 use mitosis::Running;
 use mt_vm::Template;
 use rustix::fs::{SeekFrom, seek};
@@ -218,7 +218,7 @@ impl Frozen {
 #[test]
 #[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
 fn a_family_of_clones_only_shares_its_ancestors() {
-    let original = boot();
+    let original = boot_with_cpus(supervisor(), 4);
     start_writing(&original, 0);
     // Todas se congelan a media escritura, y son sus clones quienes la acaban.
     let origin = Frozen::new(original, 0);

@@ -3,15 +3,18 @@ use crate::bus::{FrozenDevice, MAX_DEVICES};
 use crate::error::{Error, Result};
 use mt_devices::virtio::MmioState;
 use mt_devices::{Image, ImageState, NetState, SerialState, VsockState, bounded};
-use mt_kvm::{SealedMemory, VmState};
+use mt_kvm::{SealedMemory, VcpuState, VmState};
 use serde::{Deserialize, Serialize};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+const MAX_VCPUS: usize = boot::MAX_CPUS as usize;
 
 /// Una máquina congelada de la que se sacan clones. No cambia nunca: ni su memoria ni su disco.
 #[derive(Clone, Debug)]
 pub struct Template {
     pub(crate) memory: SealedMemory,
     pub(crate) vm: VmState,
+    pub(crate) vcpus: Vec<VcpuState>,
     pub(crate) serial: SerialState,
     pub(crate) devices: Vec<FrozenDevice>,
 }
@@ -19,6 +22,8 @@ pub struct Template {
 /// Una [`Template`] sin sus ficheros, para mandarla a otro proceso del mismo equipo.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TemplateState {
+    #[serde(deserialize_with = "bounded::<_, _, MAX_VCPUS>")]
+    vcpus: Vec<VcpuState>,
     vm: VmState,
     serial: SerialState,
     #[serde(deserialize_with = "bounded::<_, _, MAX_DEVICES>")]
@@ -52,6 +57,7 @@ impl Template {
         });
         let state = TemplateState {
             devices: devices.collect(),
+            vcpus: self.vcpus.clone(),
             vm: self.vm.clone(),
             serial: self.serial.clone(),
         };
@@ -63,6 +69,9 @@ impl Template {
     /// al sacar cada clon.
     pub fn import(state: TemplateState, files: Vec<OwnedFd>) -> Result<Self> {
         const MISSING: Error = Error::Template("it lacks files");
+        if state.vcpus.is_empty() {
+            return Err(Error::Template("it has no CPUs"));
+        }
         let mut files = files.into_iter();
         let memory = SealedMemory::from_fd(files.next().ok_or(MISSING)?)?;
         boot::check_memory(memory.size())?;
@@ -87,6 +96,7 @@ impl Template {
         Ok(Self {
             memory,
             vm: state.vm,
+            vcpus: state.vcpus,
             serial: state.serial,
             devices,
         })
@@ -118,15 +128,15 @@ impl TemplateState {
 mod tests {
     use super::*;
 
+    fn is_whole(bytes: &[u8]) -> bool {
+        let read = postcard::take_from_bytes::<TemplateState>(bytes);
+        read.is_ok_and(|(_, rest)| rest.is_empty())
+    }
+
     #[test]
     fn a_state_cannot_bring_devices_without_end() {
         // A base de ceros se entiende todo, y lo último es cuántos dispositivos hay.
-        let is_whole = |len: &usize| {
-            let zeros = vec![0; *len];
-            let read = postcard::take_from_bytes::<TemplateState>(&zeros);
-            read.is_ok_and(|(_, rest)| rest.is_empty())
-        };
-        let len = (1..10_000).find(is_whole).unwrap();
+        let len = (1..10_000).find(|len| is_whole(&vec![0; *len])).unwrap();
         let read = |count: usize| {
             let mut bytes = vec![0; len + count * 100];
             bytes[len - 1] = count as u8;
@@ -134,5 +144,19 @@ mod tests {
         };
         assert_eq!(read(MAX_DEVICES), Ok(MAX_DEVICES));
         assert!(read(MAX_DEVICES + 1).is_err());
+    }
+
+    #[test]
+    fn a_state_cannot_bring_cpus_without_end() {
+        // Lo primero es cuántas vCPU hay.
+        let read = |count: usize| {
+            let mut bytes = vec![0; 100_000];
+            bytes[0] = count as u8;
+            postcard::take_from_bytes::<TemplateState>(&bytes).map(|(state, _)| state)
+        };
+        assert_eq!(read(MAX_VCPUS).unwrap().vcpus.len(), MAX_VCPUS);
+        assert!(read(MAX_VCPUS + 1).is_err());
+        let refused = Template::import(read(0).unwrap(), Vec::new());
+        assert!(matches!(refused, Err(Error::Template("it has no CPUs"))));
     }
 }
