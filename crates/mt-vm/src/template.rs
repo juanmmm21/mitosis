@@ -1,8 +1,8 @@
 use crate::boot;
-use crate::bus::FrozenDevice;
+use crate::bus::{FrozenDevice, MAX_DEVICES};
 use crate::error::{Error, Result};
 use mt_devices::virtio::MmioState;
-use mt_devices::{Image, ImageState, NetState, SerialState, VsockState};
+use mt_devices::{Image, ImageState, NetState, SerialState, VsockState, bounded};
 use mt_kvm::{SealedMemory, VmState};
 use serde::{Deserialize, Serialize};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -21,6 +21,7 @@ pub struct Template {
 pub struct TemplateState {
     vm: VmState,
     serial: SerialState,
+    #[serde(deserialize_with = "bounded::<_, _, MAX_DEVICES>")]
     devices: Vec<DeviceState>,
 }
 
@@ -110,5 +111,28 @@ impl TemplateState {
     pub fn has_network(&self) -> bool {
         let is_network = |device: &DeviceState| matches!(device, DeviceState::Network(..));
         self.devices.iter().any(is_network)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_state_cannot_bring_devices_without_end() {
+        // A base de ceros se entiende todo, y lo último es cuántos dispositivos hay.
+        let is_whole = |len: &usize| {
+            let zeros = vec![0; *len];
+            let read = postcard::take_from_bytes::<TemplateState>(&zeros);
+            read.is_ok_and(|(_, rest)| rest.is_empty())
+        };
+        let len = (1..10_000).find(is_whole).unwrap();
+        let read = |count: usize| {
+            let mut bytes = vec![0; len + count * 100];
+            bytes[len - 1] = count as u8;
+            postcard::take_from_bytes::<TemplateState>(&bytes).map(|(state, _)| state.devices.len())
+        };
+        assert_eq!(read(MAX_DEVICES), Ok(MAX_DEVICES));
+        assert!(read(MAX_DEVICES + 1).is_err());
     }
 }

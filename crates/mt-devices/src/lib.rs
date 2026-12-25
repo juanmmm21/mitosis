@@ -1,6 +1,7 @@
 //! Dispositivos emulados. No saben nada de KVM: reciben accesos y dicen si hay interrupción.
 
 mod block;
+mod bounded;
 mod net;
 mod overlay;
 mod ram;
@@ -12,6 +13,7 @@ mod vsock;
 mod waker;
 
 pub use block::Block;
+pub use bounded::bounded;
 pub use net::{Call, Line, Lookup, Name, Net, NetState, Request, Switchboard};
 pub use overlay::{BLOCK_SIZE, BlankLayer, Image, ImageState, Overlay};
 pub use ram::{BadAddress, GuestRam};

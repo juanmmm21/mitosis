@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 /// Tope del kernel para un solo envío.
 const MAX_FILES: usize = 253;
-/// Sobra para el mapa de bloques de cientos de capas.
-const MAX_CONTENTS: usize = 64 << 20;
+/// Sobra para el mapa de bloques de cientos de capas. Ya leído ocupa hasta ocho veces más, porque un número
+/// pequeño viaja en un byte.
+const MAX_CONTENTS: usize = 16 << 20;
 const LENGTH_SIZE: usize = 4;
 const FILES_SPACE: usize = rustix::cmsg_space!(ScmRights(MAX_FILES));
 /// Lo que se espera a que el otro lado haga sitio.
@@ -203,6 +204,7 @@ fn timed(error: io::Error) -> ControlError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::fs::File;
     use std::os::fd::AsFd;
     use std::os::unix::fs::FileExt;
@@ -295,5 +297,27 @@ mod tests {
         });
         let slow = control.receive::<Reply>(limit);
         assert!(matches!(slow, Err(ControlError::TimedOut)));
+    }
+
+    proptest! {
+        /// El que manda decide los bytes y dónde se parten, y aun así solo hay un mensaje o un error.
+        #[test]
+        fn any_bytes_are_a_message_or_an_error(
+            claimed in prop_oneof![Just(None), any::<u32>().prop_map(Some)],
+            parts in prop::collection::vec(prop::collection::vec(prop_oneof![0u8..6, any::<u8>()], 1..40), 0..6),
+        ) {
+            let (control, mut theirs) = pair();
+            let len: usize = parts.iter().map(Vec::len).sum();
+            theirs.write_all(&claimed.unwrap_or(len as u32).to_le_bytes()).unwrap();
+            for part in &parts {
+                theirs.write_all(part).unwrap();
+            }
+            drop(theirs);
+            let first = control.receive::<Reply>(LIMIT);
+            prop_assert!(!matches!(first, Ok(None) | Err(ControlError::TimedOut)));
+            if claimed.is_none() && first.is_ok() {
+                prop_assert!(matches!(control.receive::<Reply>(LIMIT), Ok(None)));
+            }
+        }
     }
 }

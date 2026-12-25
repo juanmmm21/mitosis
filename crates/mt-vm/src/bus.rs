@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 const FIRST_ADDRESS: u64 = 0xd000_0000;
 const WINDOW: u64 = 0x1000;
 /// Líneas del PIC que un PC deja libres para tarjetas.
-const LINES: [u32; 4] = [5, 9, 10, 11];
+const LINES: [u32; MAX_DEVICES] = [5, 9, 10, 11];
+pub(crate) const MAX_DEVICES: usize = 4;
 
 /// La RAM del invitado tal y como la ven los dispositivos.
 #[derive(Clone, Debug)]
@@ -110,7 +111,7 @@ impl Bus {
     pub fn attach(&mut self, device: Device) -> Result<u32> {
         let line = *LINES
             .get(self.devices.len())
-            .ok_or(Error::TooManyDevices(LINES.len()))?;
+            .ok_or(Error::TooManyDevices(MAX_DEVICES))?;
         self.devices.push(device);
         Ok(line)
     }

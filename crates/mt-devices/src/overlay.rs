@@ -1,3 +1,4 @@
+use crate::bounded;
 use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -10,6 +11,8 @@ use std::sync::Arc;
 
 /// Unidad de copia de la capa.
 pub const BLOCK_SIZE: u64 = 4096;
+/// Las que se aceptan de otro proceso. Cada una trae su fichero, y en un mensaje no caben más.
+const MAX_LAYERS: usize = 253;
 
 /// Contenido de un disco que ya no cambia: una imagen base y las capas cerradas encima (ADR 0002).
 #[derive(Clone, Debug)]
@@ -24,6 +27,7 @@ pub struct Image {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImageState {
     /// Por capa, el mapa de los bloques que tiene.
+    #[serde(deserialize_with = "bounded::<_, _, MAX_LAYERS>")]
     layers: Vec<Vec<u64>>,
 }
 
@@ -396,6 +400,19 @@ mod tests {
             1 => Just(Step::Fork),
         ];
         prop::collection::vec((any::<prop::sample::Index>(), step), 1..24)
+    }
+
+    #[test]
+    fn a_state_cannot_bring_layers_without_end() {
+        let read = |count: usize| {
+            let state = ImageState {
+                layers: vec![Vec::new(); count],
+            };
+            let bytes = postcard::to_stdvec(&state).unwrap();
+            postcard::from_bytes::<ImageState>(&bytes).map(|state| state.layers.len())
+        };
+        assert_eq!(read(MAX_LAYERS), Ok(MAX_LAYERS));
+        assert!(read(MAX_LAYERS + 1).is_err());
     }
 
     proptest! {

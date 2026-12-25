@@ -321,6 +321,7 @@ dependencies = [
  "mt-protocol",
  "mt-vm",
  "postcard",
+ "proptest",
  "rustix",
  "serde",
  "tempfile",
