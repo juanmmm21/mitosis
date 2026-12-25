@@ -3,6 +3,8 @@
 // Cada fichero de pruebas compila esto por su cuenta, y no todos lo usan entero.
 #![allow(dead_code)]
 
+pub mod model;
+
 use mitosis::{Boot, Limits, Lookup, Name, Outside, Running, Supervisor};
 use mt_protocol::{Client, Command, ExitStatus, Output};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
@@ -133,6 +135,17 @@ pub fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap()
 }
 
+/// Un `XDG_RUNTIME_DIR` para la prueba: los nombres van aparte, pero el systemd que pone los topes es el de
+/// siempre.
+pub fn runtime() -> tempfile::TempDir {
+    let runtime = tempfile::tempdir().unwrap();
+    let real = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+    for entry in ["systemd", "bus"] {
+        symlink(real.join(entry), runtime.path().join(entry)).unwrap();
+    }
+    runtime
+}
+
 /// Máquina con nombre que se para al soltarla.
 pub struct Named {
     process: Child,
@@ -141,12 +154,7 @@ pub struct Named {
 
 impl Named {
     pub fn start(name: &str) -> Self {
-        let runtime = tempfile::tempdir().unwrap();
-        // Los nombres van aparte, pero el systemd que pone los topes es el de siempre.
-        let real = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
-        for entry in ["systemd", "bus"] {
-            symlink(real.join(entry), runtime.path().join(entry)).unwrap();
-        }
+        let runtime = runtime();
         let process = mitosis(&["run", LIMIT, "--name", name])
             .env("XDG_RUNTIME_DIR", runtime.path())
             .spawn()
