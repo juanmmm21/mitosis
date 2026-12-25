@@ -7,10 +7,12 @@
 mod common;
 
 use clap::Parser;
-use common::{boot, shell, supervisor};
+use common::{boot, boot_with, reaching, shell, supervisor};
 use mitosis::Running;
 use mt_vm::Template;
 use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::os::unix::fs::MetadataExt;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -232,6 +234,49 @@ fn measure_memory(template: &Template, together: u32) {
     );
 }
 
+/// Con el otro extremo en este mismo equipo: es lo que cuesta pasar por la máquina, no lo que da una red.
+fn measure_network() {
+    const MOVED_MIB: u32 = 256;
+    const CALLS: u32 = 200;
+    let machine = boot_with(&reaching(|mut stream: TcpStream| {
+        // La primera letra dice qué hacer con el resto.
+        let mut order = [0];
+        if stream.read_exact(&mut order).is_err() {
+            return;
+        }
+        let zeros = vec![0; 1 << 20];
+        let result = match &order {
+            b"d" => (0..MOVED_MIB).try_for_each(|_| stream.write_all(&zeros)),
+            _ => io::copy(&mut stream, &mut io::sink()).map(|_| ()),
+        };
+        result
+            .and_then(|()| stream.shutdown(Shutdown::Write))
+            .unwrap();
+    }));
+    // Mide el reloj de dentro, sin contar lo que tarda en arrancar el programa.
+    let time = |body: &str| -> f64 {
+        let script = format!(
+            r#"perl -MIO::Socket::INET -MTime::HiRes=time -e '
+                sub dial {{ IO::Socket::INET->new(PeerAddr => "203.0.113.7:80") or die "connect: $!" }}
+                $start = time; {body}; print time - $start'"#
+        );
+        shell(&machine, &script).parse().unwrap()
+    };
+    let down = "$s = dial; syswrite $s, q(d); 1 while sysread $s, $b, 1 << 20";
+    let up = format!(
+        "$s = dial; $b = chr(0) x (1 << 20); syswrite $s, q(u);
+         for (1..{MOVED_MIB}) {{ $n = 0; $n += syswrite $s, $b, 1 << 20, $n while $n < 1 << 20 }}
+         shutdown $s, 1; sysread $s, $b, 1"
+    );
+    let calls = format!("for (1..{CALLS}) {{ $s = dial; close $s }}");
+    println!(
+        "\nnetwork: {:.0} MiB/s in, {:.0} MiB/s out, {:.2} ms per connection",
+        f64::from(MOVED_MIB) / time(down),
+        f64::from(MOVED_MIB) / time(&up),
+        time(&calls) * 1e3 / f64::from(CALLS),
+    );
+}
+
 fn main() {
     let options = Options::parse();
     println!(
@@ -253,4 +298,5 @@ fn main() {
         "memory (MiB)", "private", "template", "kernel", "total"
     );
     measure_memory(&template, options.together);
+    measure_network();
 }
