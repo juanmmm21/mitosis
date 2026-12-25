@@ -40,6 +40,10 @@ sockets de quien hable con él. Nada más:
 - **seccomp con lista de lo permitido**, y lo demás mata el proceso. No basta con devolver un error: un
   proceso que pide algo así ya no es de fiar. De `ioctl`, solo las peticiones de KVM que usamos.
   Ni memoria ejecutable nueva, ni procesos, ni sockets nuevos, ni señales a otros.
+- **Los envíos no pueden llevar `MSG_FASTOPEN`**, que conecta un socket sin pasar por `connect`, y
+  `setsockopt` solo toca lo común a cualquier socket, no lo propio de IP o TCP.
+- **Todos los hilos comparten el montón principal.** Los que glibc da a los demás hilos abren un fichero de
+  `/proc` al encoger, y el filtro mataba la máquina sin que nadie hubiera hecho nada malo.
 - **Tres llamadas se niegan sin matar**, porque la biblioteca estándar las intenta y tiene alternativa:
   `clone3`, cuyas opciones no ve el filtro, y `statx` y `newfstatat`, que aceptan rutas.
 - **Sin volcados**: el proceso no se puede inspeccionar desde fuera ni deja la RAM del invitado en disco.
@@ -56,8 +60,8 @@ cgroup (ADR 0004).
 
 ## La red cerrada
 
-Toda máquina que crea el supervisor lleva tarjeta. Al otro lado del cable solo está la puerta de enlace,
-que es código nuestro dentro del proceso de la máquina:
+Toda máquina que crea el supervisor lleva tarjeta, con su propio hilo. Al otro lado del cable solo está la
+puerta de enlace, que es código nuestro dentro del proceso de la máquina:
 
 - **Todas usan la misma dirección** (10.0.2.2, con puerta de enlace en 10.0.2.1) y la misma MAC. Ninguna ve a
   otra, así que un clon no tiene que cambiar nada. La red es un /30: sin más vecinos, todo pasa por la
@@ -77,6 +81,33 @@ No hay IPv6: el kernel del invitado no lo trae.
 En el PC de desarrollo, dos tandas de `scripts/bench.sh` sin tarjeta y dos con ella, intercaladas (15
 arranques y 60 clones cada una, medianas): clon listo, 3,6 y 3,7 ms sin ella y 3,5 y 3,5 con ella; primera
 orden contestada, de 5,3 a 5,6 ms; arrancar, de 37,9 y 38,1 a 38,7 y 38,4.
+
+## Las conexiones que se dejan salir
+
+- **TCP acaba en el proceso de la máquina.** Con el invitado se habla segmento a segmento; por fuera hay un
+  socket normal. Son dos conexiones distintas y solo pasan de una a otra los datos.
+- **El socket lo abre el supervisor y lo pasa ya conectado**, porque la jaula no deja crear ninguno. La máquina
+  se lo pide por una línea propia, aparte de la de control: número de llamada, dirección y puerto. Lo que
+  llega por ella no es de fiar, y quien decide es el supervisor (`Outside`), que puede hasta cambiar el destino.
+- **Sin `Outside` no hay línea**: una máquina cerrada no tiene ni a quién pedírselo. El permiso es de quien la
+  pone en marcha y no viaja con la plantilla. Hasta que haya lista de dominios, solo lo usan las pruebas.
+- **Al invitado se le confirma la llamada cuando fuera ya hay conexión.** Si no la hay, recibe un corte.
+- **Nada opcional de TCP**, ni escalado de ventana ni control de congestión: entre los dos hay memoria. Sí se
+  repite lo que no confirma, porque Linux tira lo que le llega cuando anda justo de sitio.
+- **Un corte no se confunde con una despedida.** Si la máquina muere, se congela o el invitado corta, fuera se
+  ve un corte: lo que estuviera a medias no parece entero.
+- **Al congelar no pasa ninguna conexión.** La plantilla lleva la lista de las que había, y cada clon recibe un
+  corte por cada una nada más despertar. Sin eso, un programa que solo escuchase esperaría para siempre.
+- **Topes por máquina**: 64 conexiones, 64 KiB en cada sentido y 16 abriéndose a la vez. Una que no recoja sus
+  respuestas espera ella; no acumula hilos ni descriptores en el supervisor.
+
+**Sin cubrir**: lo que el kernel guarda en los sockets de fuera se cobra al supervisor, que los crea, y no a
+la familia (ADR 0004).
+
+En el PC de desarrollo, con el otro extremo en el mismo equipo, dos tandas: 640 y 730 MiB/s hacia dentro,
+1.160 y 1.170 hacia fuera y 0,22 ms por conexión. Es lo que cuesta pasar por la máquina, no lo que da una
+red. Clon listo, primera respuesta y memoria por clon no cambian más de lo que varían solos (dos tandas antes
+y dos después, intercaladas).
 
 ## Elegir ganador
 
