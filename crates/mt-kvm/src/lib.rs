@@ -5,6 +5,7 @@ mod error;
 mod memory;
 mod process;
 pub mod random;
+pub mod resolver;
 mod state;
 pub mod sys;
 mod vcpu;
