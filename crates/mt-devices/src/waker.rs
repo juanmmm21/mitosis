@@ -75,6 +75,18 @@ impl Interest {
         !self.unfinished && self.deadline.is_none() && self.sources.is_empty()
     }
 
+    /// Si ya ha pasado algo de eso, sin contar los avisos: [`Interest::wait`] volvería en el acto.
+    pub fn is_due(&self) -> io::Result<bool> {
+        if self.unfinished || self.deadline.is_some_and(|end| end <= Instant::now()) {
+            return Ok(true);
+        }
+        let sources = self.sources.iter();
+        let mut fds: Vec<_> = sources
+            .map(|(fd, events)| PollFd::from_borrowed_fd(fd.as_fd(), *events))
+            .collect();
+        Ok(poll(&mut fds, Some(&Timespec::default()))? > 0)
+    }
+
     /// Espera a que pase algo de eso o a que llegue un aviso.
     pub fn wait(&self, waker: &Waker) -> io::Result<()> {
         let left = |deadline: Instant| deadline.saturating_duration_since(Instant::now());

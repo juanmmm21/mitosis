@@ -31,3 +31,8 @@ START_HERE.md
 
 # Notas internas de handoff (nunca en git)
 PROGRESS.md
+
+# Fuzzing: lo que genera cada máquina
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
