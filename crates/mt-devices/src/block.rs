@@ -167,7 +167,10 @@ impl VirtioDevice for Block {
             return Err(QueueError::Request("the disk has exactly one queue"));
         };
         let mut interrupt = false;
-        while let Some(chain) = queue.pop(ram)? {
+        // Solo lo que ya hay: cada petición posterior trae su propio aviso. Si no, las demás vCPU podrían
+        // tener a esta sirviéndoles sin fin.
+        for _ in 0..queue.pending(ram)? {
+            let Some(chain) = queue.pop(ram)? else { break };
             let written = self.serve(&chain, ram)?;
             interrupt |= queue.complete(ram, &chain, written)?;
         }
@@ -187,8 +190,10 @@ mod tests {
     use super::*;
     use crate::BlankLayer;
     use crate::overlay::Image;
+    use crate::ram::BadAddress;
     use crate::testing::{Driver, Ram};
     use proptest::prelude::*;
+    use std::cell::Cell;
     use std::io::Write;
 
     const HEADER: u64 = 0x4000;
@@ -226,6 +231,61 @@ mod tests {
                 .unwrap()
         );
         (ram.bytes(STATUS, 1)[0], driver.take_used(ram).unwrap())
+    }
+
+    /// Una memoria en la que, por cada petición atendida, otra vCPU ya ha puesto una más.
+    struct Insistent {
+        ram: Ram,
+        available: u64,
+        used: u64,
+        answered: Cell<u32>,
+    }
+
+    impl GuestRam for Insistent {
+        fn size(&self) -> u64 {
+            self.ram.size()
+        }
+        fn read(&self, address: u64, out: &mut [u8]) -> Result<(), BadAddress> {
+            self.ram.read(address, out)
+        }
+        fn write(&self, address: u64, data: &[u8]) -> Result<(), BadAddress> {
+            self.ram.write(address, data)
+        }
+        fn load_index(&self, address: u64) -> Result<u16, BadAddress> {
+            self.ram.load_index(address)
+        }
+        fn store_index(&self, address: u64, value: u16) -> Result<(), BadAddress> {
+            if address == self.used + 2 {
+                self.answered.set(self.answered.get() + 1);
+                assert!(self.answered.get() < 100, "it never lets go");
+                let next = self.ram.load_index(self.available + 2)?.wrapping_add(1);
+                self.ram.store_index(self.available + 2, next)?;
+            }
+            self.ram.store_index(address, value)
+        }
+    }
+
+    #[test]
+    fn a_notice_only_serves_what_was_there_when_it_came() {
+        let ram = Ram::new(0x10000);
+        let mut driver = Driver::new(&ram, 0x1000, 8);
+        let mut queue = driver.device_queue(&ram);
+        ram.write(HEADER, &REQUEST_GET_ID.to_le_bytes()).unwrap();
+        for _ in 0..2 {
+            driver.add(&ram, &[(HEADER, 16)], &[(DATA, 20), (STATUS, 1)]);
+        }
+        let ram = Insistent {
+            available: driver.available(),
+            used: driver.used(),
+            answered: Cell::new(0),
+            ram,
+        };
+        let mut block = device(1);
+        block
+            .notify(0, std::slice::from_mut(&mut queue), &ram)
+            .unwrap();
+        assert_eq!(ram.answered.get(), 2);
+        assert_eq!(queue.pending(&ram), Ok(2));
     }
 
     #[test]
