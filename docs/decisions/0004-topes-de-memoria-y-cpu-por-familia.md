@@ -26,13 +26,28 @@ compilando dejan sin memoria al escritorio, y la jaula (ADR 0003) no lo impide.
 
 ## Cómo se cuenta
 
-- **Un clon**: `room`, más 8 MiB de su proceso, más las tablas de páginas. Una máquina que arranca de cero,
-  toda su RAM y lo mismo de más.
+- **Un clon**: `room`, más 8 MiB de su proceso, 8 de lo que tenga a medio escribir en disco y las tablas de páginas.
+  Una máquina que arranca de cero, toda su RAM y lo mismo de más.
 - **La plantilla crece una vez para todos** con lo que sus clones tocan donde no tenía nada. Se guarda el
   menor de dos números: sus huecos o lo que les queda por escribir a sus clones.
 - **Lo gastado** es lo que el kernel cobra al grupo, sin la caché de ficheros, que se puede tirar.
 - Cada familia solo conoce lo suyo: dos a la vez pueden prometer la misma memoria del equipo. Sus topes
   siguen valiendo.
+
+## Lo que está a medio escribir en el disco
+
+Lo que una máquina escribe en su capa es memoria del equipo hasta que llega al disco, se le cobra a ella y el kernel no
+puede quitársela mientras tanto. Un Linux que compila llena además toda su RAM de caché. Juntas las dos cosas, el kernel
+mataba por memoria máquinas que no se habían pasado: salió al preparar un proyecto grande, y una prueba que solo escribe
+deprisa lo repetía cada vez. Dar más margen no lo arregla, porque lo pendiente crece con él (78 MiB
+en un caso con 64 de más).
+
+Por eso **cada 8 MiB escritos se espera a que lleguen al disco** (`fdatasync`), y esos 8 MiB se le guardan a cada máquina.
+Es una llamada más permitida en la jaula, sobre ficheros que ya tiene abiertos. La máquina se para mientras espera, unos
+milisegundos.
+
+Dos tandas antes y dos después, intercaladas: compilar y probar en un clon, 1,8 s antes y de 1,8 a 1,9 después; clon
+listo, 3,6 y 3,5 ms antes y 3,7 y 3,7 después; arrancar, igual.
 
 ## Por qué no un solo grupo
 

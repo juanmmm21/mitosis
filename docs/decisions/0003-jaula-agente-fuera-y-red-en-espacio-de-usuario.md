@@ -291,6 +291,26 @@ Probado el 2026-12-25 con dos Haiku y una copia de este repositorio con una prue
 10 s, medio céntimo entre ambos, y juzgar cada parche costó 2,2 s. El código era el mismo; ganó el que llevaba dos líneas
 menos de comentario.
 
+## ¿Mejor que un solo agente?
+
+Medido el 2026-12-25 con dos fallos reales, ya arreglados, de dos proyectos en Rust: uno de unas líneas en el planificador
+de `local-ci-runner` y otro, de un proyecto privado, que tocó siete ficheros. Cada agente vio la descripción y una prueba
+que fallaba, sin la historia. Después, a cada parche se le pasaron otras que no vio (`scripts/check-patches.sh`),
+comprobadas antes con el arreglo original. Cada participante cuenta también como un agente solo.
+
+- **El fácil**, dos carreras de cuatro Haiku y una de tres Sonnet: los once bien. Haiku, de 16 a 31 s y medio céntimo
+  cada uno; Sonnet, de 23 a 26 s y 13 céntimos.
+- **El difícil**, igual: de ocho Haiku, seis bien, uno que aprobaba la prueba que veía y estaba mal, y uno sin parche por
+  pasarse de la memoria que se le dio (900 MiB). De 158 a 237 s y 4 céntimos cada uno. Los tres Sonnet, bien: de 133 a
+  147 s y 49 céntimos.
+- **Las cuatro carreras de Haiku dieron un ganador correcto**, pero el juez no descartó ningún parche: todos los que
+  llegaron pasaban la prueba visible. El que estaba mal perdió por tener más líneas que el ganador, no porque se notara.
+
+**Lo que dice**: con una prueba que falla y el agente puede ejecutar, uno solo casi siempre llega a aprobarla. Competir
+cuesta tantas veces más como agentes y aquí apenas aportó: cubrirse de que uno se quede sin parche. En el difícil,
+cuatro Haiku juntos gastaron la tercera parte que un Sonnet, y los tres Sonnet acertaron. Lo que decide es lo buena que sea la prueba: ningún número
+de agentes compensa una que deja pasar un arreglo a medias. Son dos fallos y 22 agentes, muy pocos para dar porcentajes.
+
 ## Consecuencias
 
 - Si una versión de Claude Code deja de poder encerrarse, `mitosis agent` se niega a trabajar. Mejor eso que una jaula
