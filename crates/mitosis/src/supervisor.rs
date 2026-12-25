@@ -24,7 +24,7 @@ const RENEW_LIMIT: Duration = Duration::from_secs(20);
 /// Congelar un clon copia su memoria, que puede ser de gigas.
 const FREEZE_LIMIT: Duration = Duration::from_secs(60);
 /// Lo que se espera a que un proceso que ha cortado cuente por qué.
-const LAST_WORDS: Duration = Duration::from_secs(1);
+pub(crate) const LAST_WORDS: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -381,7 +381,8 @@ impl Running {
     }
 }
 
-fn is_cut_off(error: &ClientError) -> bool {
+/// Si la máquina ha cortado, en vez de negarse o de tardar demasiado.
+pub(crate) fn is_cut_off(error: &ClientError) -> bool {
     match error {
         ClientError::Closed => true,
         ClientError::Protocol(ProtocolError::Io(error)) => error.kind() != io::ErrorKind::TimedOut,
