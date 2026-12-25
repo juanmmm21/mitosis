@@ -267,13 +267,29 @@ entre los dos. Los dos parches fueron casi iguales.
 
 ## Elegir ganador
 
-1. Se prepara una plantilla con el repo, las dependencias y la compilación en caliente.
-2. Cada agente trabaja en su clon.
-3. De cada clon sale solo un parche.
-4. **El parche se aplica en un clon limpio y los tests se pasan allí**, con los ficheros de test
-   originales: el estado del clon del agente no cuenta, ni vale retocar los tests para aprobar.
-5. Entre los que pasan se ordena por criterios simples y visibles (tamaño del parche, tiempo). El
-   resto se descarta. El ganador se entrega como parche o rama local; mitosis nunca hace push.
+Cuando acaban todos, `mitosis race` juzga los parches de uno en uno, cada uno en un clon recién sacado de la plantilla.
+
+- **El clon del agente no cuenta.** Lo que haya instalado o tocado fuera del proyecto no viaja en el parche, así que un
+  arreglo que solo funciona en su máquina suspende.
+- **Quien lanza la carrera dice qué rutas no se tocan** (`--protect`, un fichero o una carpeta). mitosis no adivina cuáles
+  son las pruebas. Sin ninguna, avisa de que un agente puede aprobar cambiándolas.
+- **Lo protegido se quita del parche fuera, antes de aplicarlo.** No hay nada que restaurar dentro, y tampoco entra un
+  fichero añadido junto a las pruebas. Las pruebas nuevas de un agente honrado se quedan en su parche, pero no cuentan
+  para juzgarlo. Al agente se le dice qué rutas son.
+- **Gana el que cambia menos líneas**, sin contar lo protegido; a igualdad, el que acabó antes. Los que tocan ficheros
+  binarios van detrás, porque no tienen líneas que contar. Un parche que solo toca lo protegido queda fuera.
+- **Dos parches idénticos se prueban una vez.** Los casi iguales no se reconocen.
+- **Lo que dicen las pruebas va a un fichero**, con tope y sin caracteres de control: ahí ya corre código del agente.
+- Los parches se guardan antes de juzgar, enteros. Por la salida salen los que pasan, el mejor primero; el código es 1
+  si no pasa ninguno. mitosis no los aplica ni hace push.
+
+**Sin cubrir**: las pruebas corren en el mismo sitio que el código que prueban, así que uno hecho para engañarlas puede
+hacerlo. También cambiar cómo se lanzan (un `Cargo.toml` que desactive pruebas), si eso no se protege. Y el tamaño no
+mide la calidad: pasar las pruebas y ser corto no quita leer el parche.
+
+Probado el 2026-12-25 con dos Haiku y una copia de este repositorio con una prueba que fallaba: los dos la arreglaron en
+10 s, medio céntimo entre ambos, y juzgar cada parche costó 2,2 s. El código era el mismo; ganó el que llevaba dos líneas
+menos de comentario.
 
 ## Consecuencias
 
