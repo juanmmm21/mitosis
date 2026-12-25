@@ -15,7 +15,22 @@ use std::ptr;
 /// Si algo falla, el proceso no debe seguir: puede haberse quedado a medio encerrar.
 pub fn enclose() -> Result<()> {
     require_single_thread()?;
+    share_one_heap()?;
     enclose_thread()
+}
+
+/// Que todos los hilos pidan memoria al montón principal. Los que glibc da a los demás miran un fichero de
+/// `/proc` al encoger, y eso aquí dentro mata el proceso. No quita los que ya hubiera.
+fn share_one_heap() -> Result<()> {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: argumentos enteros.
+    if unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) } == 0 {
+        return Err(Error::Os {
+            operation: "sharing one heap among threads",
+            source: io::ErrorKind::Unsupported.into(),
+        });
+    }
+    Ok(())
 }
 
 /// Encierra a este hilo y a los que cree.
