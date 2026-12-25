@@ -8,7 +8,7 @@ use mt_protocol::{ClientError, Command, ExitStatus, Output};
 use mt_vm::Template;
 use std::fmt::{self, Display, Formatter};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{self, Child, Stdio};
 use std::time::Duration;
 
@@ -59,6 +59,10 @@ pub enum ProjectError {
     Collect(String),
     #[error("the changes do not make an acceptable patch: {0}")]
     Patch(String),
+    #[error("the changes do not fit in the prepared project: {0}")]
+    Fit(String),
+    #[error("{0:?} is not a path of the project, counting from its root")]
+    NoSuchPath(String),
     #[error("the patch is larger than {} MiB", .0 >> 20)]
     PatchTooLarge(usize),
     #[error(transparent)]
@@ -121,6 +125,30 @@ impl Project {
             repository: repository.to_owned(),
             tree,
         })
+    }
+
+    /// Comprueba que `path` está en esta versión y lo devuelve como lo escribe git. Es relativo a la raíz del
+    /// proyecto, aunque se haya abierto desde una subcarpeta.
+    pub fn path(&self, path: &str) -> Result<String, ProjectError> {
+        let missing = || ProjectError::NoSuchPath(path.to_owned());
+        let parts: Option<Vec<_>> = Path::new(path)
+            .components()
+            .map(|part| match part {
+                Component::Normal(name) => name.to_str(),
+                _ => None,
+            })
+            .collect();
+        let path = parts
+            .filter(|parts| !parts.is_empty())
+            .ok_or_else(missing)?;
+        let path = path.join("/");
+        let object = format!("{}:{path}", self.tree);
+        let arguments = ["rev-parse", "--verify", "--end-of-options", &object];
+        ask(&self.repository, &arguments).map_err(|error| match error {
+            ProjectError::Repository { .. } => missing(),
+            other => other,
+        })?;
+        Ok(path)
     }
 
     /// Lo copia en una máquina recién arrancada, lo prepara y la congela. `output` recibe lo que diga la
@@ -258,7 +286,7 @@ impl Inside<'_> {
     }
 
     /// Lo que dijo, por un lado si fue bien y por otro si no.
-    fn quiet(
+    pub fn quiet(
         &self,
         arguments: &[&str],
         directory: &str,
@@ -356,6 +384,43 @@ pub(crate) mod tests {
         assert!(git.0.wait().unwrap().success());
         // Cabecera, versión y cuántos objetos: el árbol y su único fichero, sin el commit.
         assert_eq!(bytes[..12], *b"PACK\0\0\0\x02\0\0\0\x02");
+    }
+
+    #[test]
+    fn a_path_of_the_project_has_to_be_in_that_version() {
+        let folder = repository();
+        let inner = folder.path().join("tests/deep");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("one"), "x\n").unwrap();
+        commands(folder.path(), &[&["add", "tests"]]);
+        commit(folder.path());
+        fs::write(folder.path().join("later"), "x\n").unwrap();
+        // Desde una subcarpeta se sigue contando desde la raíz.
+        let project = Project::open(&inner, "HEAD").unwrap();
+        for (path, expected) in [
+            ("a", "a"),
+            ("tests/", "tests"),
+            ("tests//deep/one", "tests/deep/one"),
+        ] {
+            assert_eq!(project.path(path).unwrap(), expected);
+        }
+        for wrong in [
+            "",
+            ".",
+            "./a",
+            "one",
+            "later",
+            "/a",
+            "../a",
+            "tests/../a",
+            "a/b",
+        ] {
+            let result = project.path(wrong);
+            assert!(
+                matches!(result, Err(ProjectError::NoSuchPath(_))),
+                "{wrong}: {result:?}"
+            );
+        }
     }
 
     #[test]
