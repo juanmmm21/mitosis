@@ -19,7 +19,8 @@ const DIAL_LIMIT: Duration = Duration::from_secs(10);
 /// Decide a dónde puede conectarse una máquina y qué nombres puede buscar.
 ///
 /// Es la única barrera entre lo de dentro y la red de este equipo: quien diga que sí a todo le abre también
-/// la red local, la VPN y los servicios que solo escuchan aquí.
+/// la red local, la VPN y los servicios que solo escuchan aquí. [`AllowList`](crate::AllowList) es la que
+/// va por lista.
 pub trait Outside: Debug + Send + Sync {
     /// La dirección a la que hay que conectarse cuando se pide `address`, o nada si no se puede.
     fn route(&self, address: SocketAddrV4) -> Option<SocketAddr>;

@@ -1,5 +1,6 @@
 //! Supervisor: guarda las plantillas y tiene cada máquina en su propio proceso (ADR 0002).
 
+mod allow;
 mod console;
 mod control;
 mod family;
@@ -7,6 +8,7 @@ mod outside;
 mod supervisor;
 mod worker;
 
+pub use allow::{AllowList, Destination, DestinationError};
 pub use console::Console;
 pub use control::ControlError;
 pub use family::{LimitError, Limits, Place};
