@@ -198,3 +198,56 @@ fn allowing_a_domain_keeps_the_rest_closed() {
     assert_eq!(wrong.status.code(), Some(2));
     assert!(text(&wrong.stderr).contains("not a full domain name"));
 }
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn linux_uses_all_the_cpus_it_is_given() {
+    // Lo más que admite el kernel invitado, y un número que no es potencia de dos.
+    for cpus in ["16", "6"] {
+        let script = "nproc
+            cat /sys/devices/system/cpu/cpu0/topology/package_cpus_list
+            cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list | sort -n | uniq | wc -l
+            for cpu in $(seq 0 $(($(nproc) - 1))); do
+                taskset -c $cpu sh -c 'read -r pid rest < /proc/self/stat; set -- $rest; shift 37; echo $1' &
+            done | sort -n | uniq | wc -l
+            dmesg | grep -iE 'error|warn|stall|lockup|unstable|mismatch|MTRRs disabled' || true";
+        let arguments = ["run", LIMIT, "--cpus", cpus, "--", "bash", "-c", script];
+        let output = mitosis(&arguments).output().unwrap();
+        let last = cpus.parse::<u8>().unwrap() - 1;
+        assert_eq!(
+            text(&output.stdout),
+            format!("{cpus}\n0-{last}\n{cpus}\n{cpus}\n"),
+            "{}",
+            text(&output.stderr)
+        );
+    }
+}
+
+/// Con varias vCPU, las interrupciones de un dispositivo salen de varios hilos. Si se perdiera una, quien
+/// la espera no despertaría.
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn several_cpus_share_the_disk_without_losing_anything() {
+    let script = "set -e; cd /srv
+        for n in 1 2 3 4 5 6 7 8; do
+            (
+                head -c 8M /dev/urandom > data$n
+                sha256sum < data$n > sum$n
+                sync data$n
+                for round in 1 2 3 4 5; do
+                    dd if=data$n iflag=direct bs=4k status=none | cmp - data$n
+                    dd if=data$n iflag=direct bs=64k status=none | sha256sum | cmp - sum$n
+                done
+                echo right
+            ) &
+        done
+        wait";
+    let arguments = ["run", LIMIT, "--cpus", "4", "--", "sh", "-c", script];
+    let output = mitosis(&arguments).output().unwrap();
+    assert_eq!(
+        text(&output.stdout),
+        "right\n".repeat(8),
+        "{}",
+        text(&output.stderr)
+    );
+}

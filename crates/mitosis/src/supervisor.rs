@@ -82,6 +82,8 @@ pub struct Boot<'a> {
     pub disk: &'a Path,
     /// En bytes.
     pub memory: u64,
+    /// De 1 a [`MAX_CPUS`](mt_vm::MAX_CPUS). Con más de una, la máquina no se puede congelar.
+    pub cpus: u8,
     pub command_line: &'a str,
     /// Sacar la consola del invitado por la salida de errores de este proceso.
     pub verbose: bool,
@@ -190,6 +192,7 @@ impl Supervisor {
         let (kernel, init, disk, layer) = (kernel?, init?, disk?, self.layer()?);
         let request = Request::Boot {
             memory: boot.memory,
+            cpus: boot.cpus,
             command_line: boot.command_line.to_owned(),
             verbose: boot.verbose,
             online: self.outside.is_some(),

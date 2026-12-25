@@ -86,6 +86,7 @@ fn main() {
         init: &path("MITOSIS_INIT"),
         disk: &path("MITOSIS_DISK"),
         memory,
+        cpus: 1,
         command_line: "console=ttyS0 reboot=k panic=-1 quiet",
         verbose: false,
     });

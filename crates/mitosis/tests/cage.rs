@@ -22,6 +22,7 @@ fn a_process_killed_by_its_cage_is_told_apart() {
             init: &file,
             disk: &file,
             memory: 128 << 20,
+            cpus: 1,
             command_line: "",
             verbose: false,
         };

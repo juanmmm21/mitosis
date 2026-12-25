@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{boot, path, shell, supervisor};
+use common::{boot, boot_with_cpus, path, shell, supervisor};
 use mitosis::{Boot, Console, Error, Running};
 use mt_protocol::{Client, Command};
 use mt_vm::{Config, Host, Machine, Outcome};
@@ -131,6 +131,7 @@ fn every_clone_wakes_up_with_its_own_randomness_time_and_identity() {
 fn a_machine_without_an_agent_cannot_be_told_apart() {
     let config = Config {
         memory: 2 << 20,
+        cpus: 1,
         disk: None,
         vsock: None,
         net: None,
@@ -185,11 +186,11 @@ fn a_clone_that_dies_does_not_take_the_others_with_it() {
 #[test]
 #[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
 fn every_thread_of_every_machine_is_caged() {
-    let check = |machine: &Running| {
+    let check = |machine: &Running, cpus: usize| {
         shell(machine, "true");
         let tasks = format!("/proc/{}/task", machine.process_id());
         let tasks: Vec<_> = std::fs::read_dir(tasks).unwrap().collect();
-        assert!(tasks.len() > 1);
+        assert!(tasks.len() > cpus);
         for task in tasks {
             let status = std::fs::read_to_string(task.unwrap().path().join("status")).unwrap();
             for expected in ["NoNewPrivs:\t1\n", "Seccomp:\t2\n"] {
@@ -198,9 +199,10 @@ fn every_thread_of_every_machine_is_caged() {
         }
     };
     let original = boot();
-    check(&original);
+    check(&original, 1);
     let clone = supervisor().clone_of(&original.freeze().unwrap()).unwrap();
-    check(&clone);
+    check(&clone, 1);
+    check(&boot_with_cpus(supervisor(), 4), 4);
 }
 
 #[test]
@@ -218,6 +220,7 @@ fn a_machine_that_cannot_start_says_why() {
             init: &path("MITOSIS_INIT"),
             disk: &disk,
             memory: 128 << 20,
+            cpus: 1,
             command_line: "",
             verbose: false,
         });

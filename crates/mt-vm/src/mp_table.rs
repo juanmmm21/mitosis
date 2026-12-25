@@ -19,11 +19,9 @@ const IO_APIC: u8 = 2;
 const IO_INTERRUPT: u8 = 3;
 const LOCAL_INTERRUPT: u8 = 4;
 
-const LAPIC_ID: u8 = 0;
 const LAPIC_VERSION: u8 = 0x14;
-const IO_APIC_ID: u8 = 1;
 const IO_APIC_VERSION: u8 = 0x11;
-const ENABLED_BOOT_PROCESSOR: u8 = 0b11;
+const BOOT_PROCESSOR: u8 = 0b10;
 const ENABLED: u8 = 1;
 const ISA_BUS: u8 = 0;
 const VECTORED: u8 = 0;
@@ -33,20 +31,29 @@ const EVERY_LAPIC: u8 = 0xff;
 /// Une los dos PIC, así que no es de ningún dispositivo.
 const CASCADE_LINE: u8 = 2;
 
-/// Puntero y tabla para un solo procesador, para copiarlos en [`ADDRESS`]. KVM lleva cada línea a
+/// Puntero y tabla para `cpus` procesadores, numerados desde cero. Van en [`ADDRESS`]. KVM lleva cada línea a
 /// la patilla del IOAPIC con su mismo número.
-pub(crate) fn build() -> Vec<u8> {
+pub(crate) fn build(cpus: u8) -> Vec<u8> {
+    // Detrás de los procesadores, para no repetir ninguno de sus números.
+    let io_apic_id = cpus;
     let mut entries = Vec::new();
     let mut count = 0u16;
     let mut add = |entry: &[u8]| {
         entries.extend_from_slice(entry);
         count += 1;
     };
-    let mut processor = [0; 20];
-    processor[..4].copy_from_slice(&[PROCESSOR, LAPIC_ID, LAPIC_VERSION, ENABLED_BOOT_PROCESSOR]);
-    add(&processor);
+    for id in 0..cpus {
+        let flags = if id == 0 {
+            ENABLED | BOOT_PROCESSOR
+        } else {
+            ENABLED
+        };
+        let mut processor = [0; 20];
+        processor[..4].copy_from_slice(&[PROCESSOR, id, LAPIC_VERSION, flags]);
+        add(&processor);
+    }
     add(&[BUS, ISA_BUS, b'I', b'S', b'A', b' ', b' ', b' ']);
-    let mut io_apic = [IO_APIC, IO_APIC_ID, IO_APIC_VERSION, ENABLED, 0, 0, 0, 0];
+    let mut io_apic = [IO_APIC, io_apic_id, IO_APIC_VERSION, ENABLED, 0, 0, 0, 0];
     io_apic[4..].copy_from_slice(&IOAPIC_ADDRESS.to_le_bytes());
     add(&io_apic);
     // Sin indicadores: en un bus ISA significa por flanco y activa en alto, como `Vm::pulse_irq`.
@@ -58,7 +65,7 @@ pub(crate) fn build() -> Vec<u8> {
             0,
             ISA_BUS,
             line,
-            IO_APIC_ID,
+            io_apic_id,
             line,
         ]);
     }
@@ -97,24 +104,33 @@ fn checksum(bytes: &[u8]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::boot::MAX_CPUS;
 
     #[test]
     fn both_parts_add_up_and_the_length_matches_the_entries() {
-        let bytes = build();
-        let (pointer, table) = bytes.split_at(POINTER_SIZE);
-        assert_eq!((checksum(pointer), checksum(table)), (0, 0));
-        assert_eq!(
-            usize::from(u16::from_le_bytes([table[4], table[5]])),
-            table.len()
-        );
-        assert!(bytes.len() <= 1024);
+        for cpus in [1, 2, MAX_CPUS] {
+            let bytes = build(cpus);
+            let (pointer, table) = bytes.split_at(POINTER_SIZE);
+            assert_eq!((checksum(pointer), checksum(table)), (0, 0));
+            assert_eq!(
+                usize::from(u16::from_le_bytes([table[4], table[5]])),
+                table.len()
+            );
+            assert!(bytes.len() <= 1024);
 
-        let mut rest = &table[HEADER_SIZE..];
-        let mut count = 0;
-        while let Some(kind) = rest.first() {
-            rest = &rest[if *kind == PROCESSOR { 20 } else { 8 }..];
-            count += 1;
+            let mut rest = &table[HEADER_SIZE..];
+            let mut count = 0;
+            let mut processors = Vec::new();
+            while let Some(kind) = rest.first() {
+                if *kind == PROCESSOR {
+                    processors.push((rest[1], rest[3]));
+                }
+                rest = &rest[if *kind == PROCESSOR { 20 } else { 8 }..];
+                count += 1;
+            }
+            assert_eq!(count, u16::from_le_bytes([table[34], table[35]]));
+            let expected = (0..cpus).map(|id| (id, if id == 0 { 0b11 } else { 1 }));
+            assert!(processors.into_iter().eq(expected));
         }
-        assert_eq!(count, u16::from_le_bytes([table[34], table[35]]));
     }
 }

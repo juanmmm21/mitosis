@@ -31,6 +31,7 @@ pub(crate) enum Request {
     /// Con cinco ficheros: kernel, init, imagen del disco y los dos de una capa vacía.
     Boot {
         memory: u64,
+        cpus: u8,
         command_line: String,
         /// Sacar la consola por la salida de errores.
         verbose: bool,

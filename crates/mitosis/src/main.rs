@@ -5,7 +5,7 @@ mod run;
 
 use clap::{Args, Parser, Subcommand};
 use mitosis::{Agent, Destination, Toolbox};
-use mt_vm::{Config, Host, Initramfs, Machine, Outcome};
+use mt_vm::{Config, Host, Initramfs, MAX_CPUS, Machine, Outcome};
 use names::{NameError, Names};
 use race::{RaceArgs, RaceError, race};
 use run::{Program, execute};
@@ -98,6 +98,9 @@ enum Command {
 struct MachineArgs {
     #[command(flatten)]
     linux: LinuxArgs,
+    /// Processors of the guest
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=i64::from(MAX_CPUS)))]
+    cpus: u8,
     /// Stop the machine after this many seconds
     #[arg(long)]
     timeout: Option<u64>,
@@ -269,6 +272,7 @@ fn boot(args: &MachineArgs) -> Result<u8, Error> {
     let initramfs = Initramfs::with_init(&read(&args.linux.init)?)?.finish()?;
     let config = Config {
         memory: args.linux.memory_size(),
+        cpus: args.cpus,
         disk: None,
         vsock: None,
         net: None,

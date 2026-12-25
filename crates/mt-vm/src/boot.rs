@@ -21,6 +21,17 @@ pub(crate) const HIGH_MEMORY: u64 = 0x10_0000;
 /// Tope de RAM: desde aquí hasta 4 GiB van los dispositivos y los controladores de interrupciones.
 pub(crate) const MAX_MEMORY: u64 = 3 << 30;
 
+/// Las que admite el kernel invitado (`CONFIG_NR_CPUS`).
+pub const MAX_CPUS: u8 = 16;
+
+pub(crate) fn check_cpus(cpus: u8) -> Result<()> {
+    if (1..=MAX_CPUS).contains(&cpus) {
+        Ok(())
+    } else {
+        Err(Error::Cpus(cpus))
+    }
+}
+
 pub(crate) fn check_memory(size: u64) -> Result<()> {
     if size <= HIGH_MEMORY || size > MAX_MEMORY {
         return Err(Error::Memory {
@@ -54,6 +65,7 @@ pub(crate) fn prepare_linux(
     kernel: &[u8],
     initramfs: &[u8],
     command_line: &str,
+    cpus: u8,
 ) -> Result<()> {
     let loaded = elf::load(kernel, memory, HIGH_MEMORY)?;
     let initramfs_address = place_initramfs(memory, &loaded, initramfs)?;
@@ -64,7 +76,7 @@ pub(crate) fn prepare_linux(
     memory.write(COMMAND_LINE, command_line.as_bytes())?;
     memory.write(COMMAND_LINE + command_line.len() as u64, &[0])?;
 
-    memory.write(mp_table::ADDRESS, &mp_table::build())?;
+    memory.write(mp_table::ADDRESS, &mp_table::build(cpus))?;
     let page = zero_page(memory.size(), initramfs_address, initramfs.len() as u32);
     memory.write(ZERO_PAGE, &page)?;
     enter_long_mode(vcpu, memory, loaded.entry, ZERO_PAGE)
@@ -182,9 +194,6 @@ pub(crate) fn enter_long_mode(
     special.efer = EFER_LONG_ENABLE | EFER_LONG_ACTIVE;
     vcpu.set_special_regs(&special)?;
 
-    // Sin un tipo por defecto, Linux trata toda la RAM como no cacheable y desactiva PAT.
-    vcpu.set_msr(MSR_MTRR_DEFAULT_TYPE, MTRR_ENABLED_WRITE_BACK)?;
-
     vcpu.set_regs(&Regs {
         rip: entry,
         rsi: boot_params,
@@ -195,31 +204,74 @@ pub(crate) fn enter_long_mode(
     Ok(())
 }
 
-/// KVM describe la CPU del anfitrión; aquí se deja como un procesador de un solo núcleo y sin
-/// virtualización: una máquina dentro de otra tendría un estado que no se guarda al congelar.
-pub(crate) fn single_cpu(mut entries: Vec<CpuidEntry>) -> Vec<CpuidEntry> {
+/// Lo que un firmware dejaría puesto en cada vCPU antes de arrancar nada.
+pub(crate) fn prepare_cpu(vcpu: &mut Vcpu, cpuid: &[CpuidEntry]) -> Result<()> {
+    vcpu.set_cpuid(cpuid)?;
+    // Sin un tipo por defecto, Linux trata toda la RAM como no cacheable y desactiva PAT.
+    vcpu.set_msr(MSR_MTRR_DEFAULT_TYPE, MTRR_ENABLED_WRITE_BACK)?;
+    Ok(())
+}
+
+/// KVM describe la CPU del anfitrión; aquí se deja como la vCPU `id` de un procesador con `cpus` núcleos
+/// de un hilo, que comparten la caché de tercer nivel. Va sin virtualización: una máquina dentro de otra
+/// tendría un estado que no se guarda al congelar.
+pub(crate) fn cpuid_for(mut entries: Vec<CpuidEntry>, id: u8, cpus: u8) -> Vec<CpuidEntry> {
     const HYPER_THREADING: u32 = 1 << 28;
     const TSC_DEADLINE: u32 = 1 << 24;
     const HYPERVISOR: u32 = 1 << 31;
     const INTEL_VIRTUALIZATION: u32 = 1 << 5;
     const AMD_VIRTUALIZATION: u32 = 1 << 2;
+    const TOPOLOGY: u32 = 0xb;
+    const SIGNIFICANT_INDEX: u32 = 1;
+    const THREAD_LEVEL: u32 = 1 << 8;
+    const CORE_LEVEL: u32 = 2 << 8 | 1;
 
-    // Topología extendida: sin estas hojas, Linux usa las clásicas, que ya dicen un núcleo.
-    entries.retain(|entry| !matches!(entry.function, 0xb | 0x1f | 0x8000_001e | 0x8000_0026));
+    let (id, cpus) = (u32::from(id), u32::from(cpus));
+    // Bits del identificador que distinguen un núcleo de otro.
+    let core_bits = cpus.next_power_of_two().trailing_zeros();
+    let last_core = (1 << core_bits) - 1;
+    let sharing = |cache: u32| {
+        const THIRD_LEVEL: u32 = 3;
+        let shared = (cache >> 5) & 0b111 == THIRD_LEVEL;
+        (cache & 0x3fff) | if shared { last_core << 14 } else { 0 }
+    };
+
+    // La topología va solo en la hoja que entienden Intel y AMD; las demás dirían la del anfitrión.
+    entries.retain(|entry| !matches!(entry.function, TOPOLOGY | 0x1f | 0x8000_0026));
     for entry in &mut entries {
         match entry.function {
             1 => {
-                entry.ebx = (entry.ebx & 0xffff) | (1 << 16);
+                entry.ebx = (entry.ebx & 0xffff) | (cpus << 16) | (id << 24);
                 entry.ecx |= TSC_DEADLINE | HYPERVISOR;
                 entry.ecx &= !INTEL_VIRTUALIZATION;
                 entry.edx &= !HYPER_THREADING;
+                if cpus > 1 {
+                    entry.edx |= HYPER_THREADING;
+                }
             }
-            4 | 0x8000_001d => entry.eax &= 0x3fff,
+            4 => entry.eax = sharing(entry.eax) | (last_core << 26),
+            0x8000_001d => entry.eax = sharing(entry.eax),
             0x8000_0001 => entry.ecx &= !AMD_VIRTUALIZATION,
-            0x8000_0008 => entry.ecx = 0,
+            0x8000_0008 => entry.ecx = (cpus - 1) | (core_bits << 12),
+            0x8000_001e => (entry.eax, entry.ebx, entry.ecx) = (id, id, 0),
             _ => {}
         }
     }
+    let levels = [(0, 1, THREAD_LEVEL), (core_bits, cpus, CORE_LEVEL)];
+    entries.extend(
+        (0..)
+            .zip(levels)
+            .map(|(index, (eax, ebx, ecx))| CpuidEntry {
+                function: TOPOLOGY,
+                index,
+                flags: SIGNIFICANT_INDEX,
+                eax,
+                ebx,
+                ecx,
+                edx: id,
+                ..CpuidEntry::default()
+            }),
+    );
     entries
 }
 
@@ -240,26 +292,69 @@ mod tests {
         assert_eq!(&page[0x21c..0x220], &1234u32.to_le_bytes());
     }
 
-    #[test]
-    fn cpuid_reports_one_core_that_cannot_virtualize() {
-        let entry = |function, value| CpuidEntry {
+    fn entry(function: u32, value: u32) -> CpuidEntry {
+        CpuidEntry {
             function,
             eax: value,
             ebx: value,
             ecx: value,
             edx: value,
             ..CpuidEntry::default()
-        };
-        let cpuid = single_cpu(vec![
-            entry(1, u32::MAX),
-            entry(0xb, 1),
-            entry(0x8000_0008, u32::MAX),
-            entry(0x8000_0001, u32::MAX),
-        ]);
-        assert_eq!(cpuid.len(), 3);
-        assert_eq!(cpuid[0].ebx >> 16, 1);
-        assert_eq!(cpuid[0].edx & (1 << 28), 0);
-        assert_eq!(cpuid[1].ecx, 0);
-        assert_eq!((cpuid[0].ecx & (1 << 5), cpuid[2].ecx & (1 << 2)), (0, 0));
+        }
+    }
+
+    fn find(entries: &[CpuidEntry], function: u32, index: u32) -> CpuidEntry {
+        let mut matching = entries
+            .iter()
+            .filter(|entry| (entry.function, entry.index) == (function, index));
+        let found = *matching.next().unwrap();
+        assert!(matching.next().is_none());
+        found
+    }
+
+    #[test]
+    fn cpuid_reports_one_core_that_cannot_virtualize() {
+        let host = [1, 0xb, 0x8000_0001, 0x8000_0008].map(|leaf| entry(leaf, u32::MAX));
+        let cpuid = cpuid_for(host.to_vec(), 0, 1);
+        let basic = find(&cpuid, 1, 0);
+        assert_eq!(basic.ebx >> 16, 1);
+        assert_eq!(basic.edx & (1 << 28), 0);
+        assert_eq!(basic.ecx & (1 << 5), 0);
+        assert_eq!(find(&cpuid, 0x8000_0001, 0).ecx & (1 << 2), 0);
+        assert_eq!(find(&cpuid, 0x8000_0008, 0).ecx, 0);
+        let cores = find(&cpuid, 0xb, 1);
+        assert_eq!((cores.eax, cores.ebx, cores.edx), (0, 1, 0));
+    }
+
+    #[test]
+    fn cpuid_tells_the_cores_of_one_processor_apart() {
+        const SECOND_LEVEL: u32 = 2 << 5;
+        const THIRD_LEVEL: u32 = 3 << 5;
+        let host = [
+            entry(1, 0),
+            entry(4, THIRD_LEVEL),
+            entry(0x1f, 1),
+            entry(0x8000_0008, 0),
+            entry(0x8000_001d, SECOND_LEVEL),
+            entry(0x8000_001e, 0xff),
+            entry(0x8000_0026, 1),
+        ];
+        // Con seis, el identificador ocupa tres bits.
+        let cpuid = cpuid_for(host.to_vec(), 5, 6);
+        assert_eq!(find(&cpuid, 1, 0).ebx, 5 << 24 | 6 << 16);
+        assert_ne!(find(&cpuid, 1, 0).edx & (1 << 28), 0);
+        assert_eq!(find(&cpuid, 4, 0).eax, THIRD_LEVEL | 7 << 14 | 7 << 26);
+        assert_eq!(find(&cpuid, 0x8000_001d, 0).eax, SECOND_LEVEL);
+        assert_eq!(find(&cpuid, 0x8000_0008, 0).ecx, 5 | 3 << 12);
+        let extended = find(&cpuid, 0x8000_001e, 0);
+        assert_eq!((extended.eax, extended.ebx, extended.ecx), (5, 5, 0));
+        let (threads, cores) = (find(&cpuid, 0xb, 0), find(&cpuid, 0xb, 1));
+        assert_eq!((threads.eax, threads.ebx, threads.edx), (0, 1, 5));
+        assert_eq!((cores.eax, cores.ebx, cores.edx), (3, 6, 5));
+        assert!(
+            !cpuid
+                .iter()
+                .any(|entry| matches!(entry.function, 0x1f | 0x8000_0026))
+        );
     }
 }

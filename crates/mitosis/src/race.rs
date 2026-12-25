@@ -247,6 +247,7 @@ impl RaceArgs {
             init: &self.linux.init,
             disk: &self.disk,
             memory: self.linux.memory_size(),
+            cpus: 1,
             command_line: &self.linux.command_line(),
             verbose: self.linux.verbose,
         })?;

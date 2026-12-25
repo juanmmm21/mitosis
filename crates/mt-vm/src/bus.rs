@@ -49,9 +49,9 @@ impl GuestRam for Ram {
     }
 }
 
-/// El disco solo lo toca el hilo de la vCPU; el canal y la red tienen además el suyo.
+/// Los tocan todas las vCPU, y el canal y la red tienen además su propio hilo.
 pub(crate) enum Device {
-    Disk(Mmio<Block>),
+    Disk(Mutex<Mmio<Block>>),
     Channel(Arc<Mutex<Mmio<Vsock>>>),
     Network(Arc<Mutex<Mmio<Net>>>),
 }
@@ -65,9 +65,9 @@ impl Device {
         }
     }
 
-    fn drain(&mut self, ram: &Ram) -> std::result::Result<bool, QueueError> {
+    fn drain(&self, ram: &Ram) -> std::result::Result<bool, QueueError> {
         match self {
-            Self::Disk(disk) => disk.drain(ram),
+            Self::Disk(disk) => lock(disk).drain(ram),
             Self::Channel(channel) => lock(channel).drain(ram),
             Self::Network(net) => lock(net).drain(ram),
         }
@@ -117,9 +117,9 @@ impl Bus {
     }
 
     /// Acaba lo que haya en las colas y devuelve las líneas que hay que activar.
-    pub fn drain(&mut self) -> Result<Vec<u32>> {
+    pub fn drain(&self) -> Result<Vec<u32>> {
         let mut lines = Vec::new();
-        for (device, line) in self.devices.iter_mut().zip(LINES) {
+        for (device, line) in self.devices.iter().zip(LINES) {
             let interrupt = device.drain(&self.ram).map_err(|source| Error::Device {
                 name: device.name(),
                 source,
@@ -135,6 +135,7 @@ impl Bus {
     pub fn freeze(self) -> Result<(Vec<FrozenDevice>, Ram)> {
         let devices = self.devices.into_iter().map(|device| match device {
             Device::Disk(disk) => {
+                let disk = disk.into_inner().unwrap_or_else(PoisonError::into_inner);
                 let registers = disk.save();
                 let image = disk.into_device().into_disk().freeze();
                 Ok(FrozenDevice::Disk(registers, image.map_err(Error::Layer)?))
@@ -172,7 +173,7 @@ impl Bus {
             return false;
         };
         match self.devices.get(index) {
-            Some(Device::Disk(disk)) => disk.read(offset, data),
+            Some(Device::Disk(disk)) => lock(disk).read(offset, data),
             Some(Device::Channel(channel)) => lock(channel).read(offset, data),
             Some(Device::Network(net)) => lock(net).read(offset, data),
             None => return false,
@@ -181,15 +182,15 @@ impl Bus {
     }
 
     /// Devuelve la línea que hay que activar, si el dispositivo pide interrupción.
-    pub fn write(&mut self, address: u64, data: &[u8]) -> Result<Option<u32>> {
+    pub fn write(&self, address: u64, data: &[u8]) -> Result<Option<u32>> {
         let Some((index, offset)) = locate(address) else {
             return Ok(None);
         };
-        let Some(device) = self.devices.get_mut(index) else {
+        let Some(device) = self.devices.get(index) else {
             return Ok(None);
         };
         let result = match device {
-            Device::Disk(disk) => disk.write(offset, data, &self.ram),
+            Device::Disk(disk) => lock(disk).write(offset, data, &self.ram),
             Device::Channel(channel) => lock(channel).write(offset, data, &self.ram),
             Device::Network(net) => lock(net).write(offset, data, &self.ram),
         };
@@ -231,7 +232,7 @@ mod tests {
             BlankLayer::new(tempfile::tempfile().unwrap()).unwrap(),
         )
         .unwrap();
-        bus.attach(Device::Disk(Mmio::new(Block::new(disk))))
+        bus.attach(Device::Disk(Mutex::new(Mmio::new(Block::new(disk)))))
             .unwrap();
         // Lo que hace un controlador: aceptar virtio 1, configurar la cola y ponerse en marcha.
         let registers: [(u64, u32); 9] = [

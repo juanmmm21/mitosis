@@ -43,11 +43,16 @@ pub fn boot() -> Running {
 }
 
 pub fn boot_with(supervisor: &Supervisor) -> Running {
+    boot_with_cpus(supervisor, 1)
+}
+
+pub fn boot_with_cpus(supervisor: &Supervisor, cpus: u8) -> Running {
     let running = supervisor.boot(Boot {
         kernel: &path("MITOSIS_KERNEL"),
         init: &path("MITOSIS_INIT"),
         disk: &path("MITOSIS_DISK"),
         memory: 128 << 20,
+        cpus,
         command_line: "console=ttyS0 reboot=k panic=-1 quiet",
         verbose: false,
     });

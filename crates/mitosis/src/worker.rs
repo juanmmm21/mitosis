@@ -121,6 +121,7 @@ fn start(
     match request {
         Request::Boot {
             memory,
+            cpus,
             command_line,
             verbose: _,
             online: _,
@@ -135,6 +136,7 @@ fn start(
             let (vsock, connector) = Vsock::new(AGENT_CHANNEL).map_err(StartError::Channel)?;
             let config = Config {
                 memory,
+                cpus,
                 disk: Some(disk),
                 vsock: Some(vsock),
                 net: Some(net()?),

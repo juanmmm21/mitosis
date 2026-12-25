@@ -1,3 +1,4 @@
+use crate::boot::MAX_CPUS;
 use crate::dump::RegisterDump;
 use mt_devices::virtio::QueueError;
 use std::io;
@@ -16,6 +17,10 @@ pub enum Error {
     InitramfsFile(usize),
     #[error("writing the guest console failed: {0}")]
     Console(#[source] io::Error),
+    #[error("a machine can have from 1 to {MAX_CPUS} CPUs, not {0}")]
+    Cpus(u8),
+    #[error("a machine with more than one CPU cannot be frozen")]
+    SeveralCpus,
     #[error("a machine cannot have more than {0} devices")]
     TooManyDevices(usize),
     #[error("the guest misused its {name}: {source}")]
@@ -38,13 +43,14 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
-    #[error("the vCPU stopped: {reason}\n{registers}")]
+    #[error("vCPU {cpu} stopped: {reason}\n{registers}")]
     Crashed {
+        cpu: usize,
         reason: String,
         registers: Box<RegisterDump>,
     },
-    #[error("the vCPU stopped: {reason} (the processor discarded the registers)")]
-    CrashedWithoutTrace { reason: String },
+    #[error("vCPU {cpu} stopped: {reason} (the processor discarded the registers)")]
+    CrashedWithoutTrace { cpu: usize, reason: String },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

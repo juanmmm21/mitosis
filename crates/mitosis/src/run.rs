@@ -21,8 +21,8 @@ const LAST_WORDS: Duration = Duration::from_secs(2);
 
 /// Lo que se deja a una máquina por encima de su RAM, para su proceso y lo que el kernel gaste en ella.
 const OVERHEAD: u64 = 64 << 20;
-/// La vCPU y el hilo que atiende el canal.
-const CPUS: u32 = 2;
+/// Para los hilos que atienden el canal y la red, aparte de las vCPU.
+const SERVICE_CPUS: u32 = 1;
 
 /// Lo que se quiere ejecutar dentro.
 #[derive(Debug)]
@@ -51,7 +51,7 @@ pub fn run(
     let limits = limited.then(|| Limits {
         memory: args.linux.memory_size() + OVERHEAD,
         room: 0,
-        cpus: CPUS,
+        cpus: u32::from(args.cpus) + SERVICE_CPUS,
     });
     let mut supervisor = Supervisor::new(scratch.to_owned(), limits)?;
     if !allow.is_empty() {
@@ -62,6 +62,7 @@ pub fn run(
         init: &args.linux.init,
         disk,
         memory: args.linux.memory_size(),
+        cpus: args.cpus,
         command_line: &args.linux.command_line(),
         verbose: args.linux.verbose,
     })?;

@@ -6,8 +6,8 @@ use mt_protocol::{
     AGENT_PORT, Client, ClientError, Command, ExitStatus, GATEWAY_ADDRESS, Output, READY_PORT,
 };
 use mt_vm::{
-    BlankLayer, Config, Connector, Error, Fresh, Host, Image, Initramfs, Machine, Net, Outcome,
-    Overlay, Template, Vsock, VsockPorts,
+    BlankLayer, Config, Connector, Error, Fresh, Host, Image, Initramfs, MAX_CPUS, Machine, Net,
+    Outcome, Overlay, Template, Vsock, VsockPorts,
 };
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
@@ -69,6 +69,7 @@ fn blank() -> BlankLayer {
 fn bare_config() -> Config {
     Config {
         memory: 4 * MIB,
+        cpus: 1,
         disk: None,
         vsock: None,
         net: None,
@@ -137,6 +138,86 @@ fn a_kick_before_running_is_not_lost() {
         Machine::bare(&host(), bare_config(), &[0xeb, 0xfe], Console::default()).unwrap();
     machine.kicker().kick();
     assert_eq!(machine.run().unwrap(), Outcome::Interrupted);
+}
+
+/// Una máquina de `cpus` vCPU en la que la primera deja `code` en 0x8000, enciende la segunda ahí y se queda
+/// dando vueltas. La segunda empieza en 16 bits.
+fn waking_a_second_cpu(cpus: u8, code: [u8; 8]) -> Machine<Console> {
+    const LAPIC: u32 = 0xfee0_0000;
+    let [low, high] = [0, 4].map(|at| u32::from_le_bytes(*code[at..].first_chunk().unwrap()));
+    let writes = [
+        (0x8000, low),
+        (0x8004, high),
+        (LAPIC + 0xf0, 0x1ff),    // encender el LAPIC propio
+        (LAPIC + 0x310, 1 << 24), // destino: la vCPU 1
+        (LAPIC + 0x300, 0x4500),  // INIT
+        (LAPIC + 0x300, 0x4608),  // STARTUP en la página 8
+    ];
+    let mut program = Vec::new();
+    for (address, value) in writes {
+        program.push(0xbb); // mov ebx, dirección
+        program.extend(address.to_le_bytes());
+        program.extend([0xc7, 0x03]); // mov dword [rbx], valor
+        program.extend(value.to_le_bytes());
+    }
+    program.extend([0xeb, 0xfe]); // jmp a sí mismo
+    let config = Config {
+        cpus,
+        ..bare_config()
+    };
+    Machine::bare(&host(), config, &program, Console::default()).unwrap()
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn whichever_cpu_ends_the_machine_ends_it_for_all() {
+    const LIMIT: Duration = Duration::from_secs(10);
+    let start = Instant::now();
+    // mov al, 0xfe; out 0x64, al
+    let finishing = waking_a_second_cpu(4, [0xb0, 0xfe, 0xe6, 0x64, 0, 0, 0, 0]);
+    let outcome = run(finishing, LIMIT);
+    assert_eq!(outcome.unwrap(), Outcome::Finished);
+
+    // lidt [0x1000], donde solo hay ceros; ud2
+    let crashing = waking_a_second_cpu(4, [0x0f, 0x01, 0x1e, 0x00, 0x10, 0x0f, 0x0b, 0]);
+    match run(crashing, LIMIT) {
+        Err(Error::Crashed { cpu, .. } | Error::CrashedWithoutTrace { cpu, .. }) => {
+            assert_eq!(cpu, 1);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Sin esperar a que venza el plazo, que también las para.
+    assert!(start.elapsed() < LIMIT);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_machine_with_several_cpus_can_be_interrupted_again_and_again() {
+    const SLICE: Duration = Duration::from_millis(20);
+    // La segunda también da vueltas; las otras dos siguen apagadas.
+    let mut machine = waking_a_second_cpu(4, [0xeb, 0xfe, 0, 0, 0, 0, 0, 0]);
+    for _ in 0..20 {
+        let start = Instant::now();
+        assert_eq!(run_for(&mut machine, SLICE).unwrap(), Outcome::Interrupted);
+        // Los avisos que sobran de la vez anterior no cortan esta.
+        assert!(start.elapsed() >= SLICE);
+    }
+    machine.kicker().kick();
+    assert_eq!(machine.run().unwrap(), Outcome::Interrupted);
+    assert!(matches!(machine.freeze(), Err(Error::SeveralCpus)));
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn the_number_of_cpus_has_limits() {
+    for cpus in [0, MAX_CPUS + 1] {
+        let config = Config {
+            cpus,
+            ..bare_config()
+        };
+        let refused = Machine::bare(&host(), config, &[0xeb, 0xfe], Console::default());
+        assert!(matches!(refused, Err(Error::Cpus(count)) if count == cpus));
+    }
 }
 
 #[test]
@@ -233,6 +314,7 @@ fn boot_linux(disk: Option<Overlay>) -> String {
         &host(),
         Config {
             memory: 128 * MIB,
+            cpus: 1,
             disk,
             vsock: None,
             net: None,
@@ -326,6 +408,7 @@ fn machine_with_agent() -> (Machine<Console>, Connector) {
         &host(),
         Config {
             memory: 128 * MIB,
+            cpus: 1,
             disk: Some(disk),
             vsock: Some(vsock),
             net: Some(net()),
