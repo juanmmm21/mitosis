@@ -1,5 +1,7 @@
-//! Varios agentes con el mismo encargo, cada uno en un clon de la misma plantilla. De cada uno sale un parche.
+//! Varios agentes con el mismo encargo, cada uno en un clon de la misma plantilla. De cada uno sale un parche, y
+//! se quedan los que pasan las pruebas.
 
+use crate::judge::{Entry, Judge};
 use crate::names::{Names, Reservation};
 use crate::run::reachable;
 use crate::{Error, LinuxArgs};
@@ -24,8 +26,8 @@ const FAMILY_OVERHEAD: u64 = 128 << 20;
 /// Lo que devuelve un shell que no puede ejecutar lo que se le pide.
 const NOT_EXECUTABLE: u8 = 126;
 const NOT_FOUND: u8 = 127;
-/// Han trabajado, pero no hay ningún parche.
-const NO_PATCH: u8 = 1;
+/// Han trabajado, pero ningún parche pasa las pruebas.
+const NO_WINNER: u8 = 1;
 
 #[derive(Debug, Args)]
 pub struct RaceArgs {
@@ -46,6 +48,12 @@ pub struct RaceArgs {
     /// Shell command that passes when the project is right
     #[arg(long, value_name = "COMMAND")]
     test: String,
+    /// File or folder that has to stay as it is, like the tests; can be repeated
+    ///
+    /// Counts from the root of the repository. The changes that an agent makes there stay in its patch, but the
+    /// patch is judged without them. Whatever decides how the tests run is worth protecting too.
+    #[arg(long, value_name = "PATH")]
+    protect: Vec<String>,
     /// How many agents compete
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=32))]
     agents: u32,
@@ -120,6 +128,14 @@ pub fn race(args: &RaceArgs) -> Result<u8, Error> {
     let names = Names::of_user()?;
     let mitosis = std::env::current_exe().map_err(Error::Itself)?;
     let project = Project::open(&args.repository, &args.revision)?;
+    let protected = args
+        .protect
+        .iter()
+        .map(|path| project.path(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    if protected.is_empty() {
+        eprintln!("nothing is protected: an agent can pass the tests by changing them");
+    }
     let supervisor = Supervisor::new(args.scratch.clone(), Some(args.limits()))?;
 
     let start = Instant::now();
@@ -131,7 +147,7 @@ pub fn race(args: &RaceArgs) -> Result<u8, Error> {
     let contestants = (1..=args.agents)
         .map(|number| enter(number, &names, &supervisor, &prepared))
         .collect::<Result<Vec<_>, _>>()?;
-    let task = args.briefing();
+    let task = args.briefing(&protected);
     let attempts: Vec<_> = thread::scope(|scope| {
         let running: Vec<_> = contestants
             .into_iter()
@@ -166,14 +182,41 @@ pub fn race(args: &RaceArgs) -> Result<u8, Error> {
         count => format!(", without {count} that did not say"),
     };
     eprintln!("spent ${known:.3} of ${:.2}{note}", args.budget);
-    let mut code = NO_PATCH;
-    for (_, saved) in attempts {
-        if let Some(path) = saved? {
-            println!("{}", path.display());
-            code = 0;
+
+    let mut entries = Vec::new();
+    for (number, (attempt, saved)) in (1..).zip(attempts) {
+        saved?;
+        if let Some(Ok(Some(patch))) = attempt.changes {
+            entries.push(Entry {
+                number,
+                patch,
+                elapsed: attempt.elapsed,
+            });
         }
     }
-    Ok(code)
+    let judge = Judge {
+        project: &project,
+        prepared: &prepared,
+        supervisor: &supervisor,
+        protected: &protected,
+        test: &args.test,
+        limit: Duration::from_secs(args.test_timeout),
+        folder: &args.output,
+    };
+    let ranking = judge.rank(entries)?;
+    for number in &ranking {
+        println!("{}", patch_path(&args.output, *number).display());
+    }
+    match ranking.first() {
+        Some(winner) => {
+            eprintln!("patch {winner} wins");
+            Ok(0)
+        }
+        None => {
+            eprintln!("no patch passes the tests");
+            Ok(NO_WINNER)
+        }
+    }
 }
 
 impl RaceArgs {
@@ -220,7 +263,9 @@ impl RaceArgs {
         let machine = supervisor.clone_of(&prepared.template)?;
         let limit = Duration::from_secs(self.test_timeout);
         match try_out(&machine, &self.test, limit, show).map_err(RaceError::Test)? {
-            ExitStatus::Code(0) => eprintln!("the tests already pass before any change"),
+            ExitStatus::Code(0) => {
+                eprintln!("the tests already pass before any change: passing them proves little")
+            }
             ExitStatus::Code(code @ (NOT_EXECUTABLE | NOT_FOUND)) => {
                 return Err(RaceError::BrokenTest(code).into());
             }
@@ -229,11 +274,19 @@ impl RaceArgs {
         Ok(())
     }
 
-    fn briefing(&self) -> String {
+    fn briefing(&self, protected: &[String]) -> String {
+        let judged = if protected.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\nIt will be run without your changes to these paths, so do not rely on them:\n\n{}",
+                protected.join("\n")
+            )
+        };
         format!(
             "The project is in {PROJECT_DIRECTORY}, inside your machine, with its dependencies ready. There is no \
              network. Do the task below by changing the files there: your changes are collected when you finish, \
-             committed or not. This command tells whether the project is right:\n\n{}\n\nTask:\n\n{}",
+             committed or not. This command tells whether the project is right:\n\n{}{judged}\n\nTask:\n\n{}",
             self.test, self.task
         )
     }
@@ -339,23 +392,23 @@ fn tell(number: u32, attempt: &Attempt) {
     eprintln!("agent {number}: {ending}, {elapsed} s{cost}{changes}");
 }
 
-/// Guarda lo que contestó y su parche, y dice dónde queda este.
-fn save(folder: &Path, number: u32, attempt: &Attempt) -> Result<Option<PathBuf>, Error> {
-    let write = |kind: &str, content: &[u8]| {
-        let path = folder.join(format!("{number}.{kind}"));
-        match fs::write(&path, content) {
-            Ok(()) => Ok(path),
-            Err(source) => Err(Error::File { path, source }),
-        }
+fn patch_path(folder: &Path, number: u32) -> PathBuf {
+    folder.join(format!("{number}.patch"))
+}
+
+/// Guarda lo que contestó y su parche.
+fn save(folder: &Path, number: u32, attempt: &Attempt) -> Result<(), Error> {
+    let write = |path: PathBuf, content: &[u8]| {
+        fs::write(&path, content).map_err(|source| Error::File { path, source })
     };
     if let Ok(Report {
         answer: Ok(answer), ..
     }) = &attempt.report
     {
-        write("txt", answer.as_bytes())?;
+        write(folder.join(format!("{number}.txt")), answer.as_bytes())?;
     }
     match &attempt.changes {
-        Some(Ok(Some(patch))) => write("patch", &patch.bytes).map(Some),
-        _ => Ok(None),
+        Some(Ok(Some(patch))) => write(patch_path(folder, number), &patch.bytes),
+        _ => Ok(()),
     }
 }

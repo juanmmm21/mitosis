@@ -1,3 +1,4 @@
+mod judge;
 mod names;
 mod race;
 mod run;
@@ -77,7 +78,9 @@ enum Command {
     /// Give the same task to several agents, each in its own clone of a prepared project
     ///
     /// The project is copied into a machine, prepared and frozen. Every agent works in a clone without network,
-    /// and all that comes out of it is a patch. The repository is not touched. Needs a systemd user session.
+    /// and all that comes out of it is a patch. Then every patch is tested in a clean clone. The ones that pass
+    /// are listed on standard output, the smallest first. The repository is not touched. Needs a systemd user
+    /// session.
     Race(Box<RaceArgs>),
     /// Serve the tools of a named machine to an agent, over MCP on standard input and output
     #[command(name = mitosis::MCP_COMMAND)]
