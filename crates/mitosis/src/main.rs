@@ -71,22 +71,7 @@ enum Command {
     /// Let Claude Code work inside a machine started with `mitosis run --name`
     ///
     /// Its only tools are the ones of `mitosis mcp`. If it announces anything else, it is stopped.
-    Agent {
-        name: String,
-        /// What it has to do
-        task: String,
-        #[command(flatten)]
-        place: PlaceArgs,
-        /// Model, as Claude Code calls it
-        #[arg(long)]
-        model: Option<String>,
-        /// Stop the agent after this many seconds
-        #[arg(long)]
-        timeout: Option<u64>,
-        /// Claude Code executable
-        #[arg(long, default_value = "claude")]
-        claude: PathBuf,
-    },
+    Agent(AgentArgs),
     /// Serve the tools of a named machine to an agent, over MCP on standard input and output
     #[command(name = mitosis::MCP_COMMAND)]
     Mcp {
@@ -101,6 +86,15 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct MachineArgs {
+    #[command(flatten)]
+    linux: LinuxArgs,
+    /// Stop the machine after this many seconds
+    #[arg(long)]
+    timeout: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct LinuxArgs {
     /// Uncompressed x86_64 kernel (vmlinux)
     #[arg(long, env = "MITOSIS_KERNEL")]
     kernel: PathBuf,
@@ -110,9 +104,6 @@ struct MachineArgs {
     /// Guest memory in MiB
     #[arg(long, default_value_t = 512, value_parser = clap::value_parser!(u64).range(32..=3072))]
     memory: u64,
-    /// Stop the machine after this many seconds
-    #[arg(long)]
-    timeout: Option<u64>,
     /// Show the guest's console, including the kernel's boot messages
     #[arg(long)]
     verbose: bool,
@@ -130,6 +121,34 @@ fn absolute(path: &str) -> Result<String, &'static str> {
         Ok(path.to_owned())
     } else {
         Err("it must be an absolute path")
+    }
+}
+
+#[derive(Debug, Args)]
+struct AgentArgs {
+    name: String,
+    /// What it has to do
+    task: String,
+    #[command(flatten)]
+    place: PlaceArgs,
+    /// Model, as Claude Code calls it
+    #[arg(long)]
+    model: Option<String>,
+    /// Stop the agent after this many seconds
+    #[arg(long)]
+    timeout: Option<u64>,
+    /// Most it can spend, in dollars at API prices; checked between turns
+    #[arg(long, value_name = "USD", value_parser = money)]
+    budget: Option<f64>,
+    /// Claude Code executable
+    #[arg(long, default_value = "claude")]
+    claude: PathBuf,
+}
+
+fn money(amount: &str) -> Result<f64, &'static str> {
+    match amount.parse() {
+        Ok(amount) if f64::is_finite(amount) && amount > 0.0 => Ok(amount),
+        _ => Err("it must be an amount above zero, like 2.50"),
     }
 }
 
@@ -180,6 +199,8 @@ enum Error {
     Supervisor(#[from] mitosis::ControlError),
     #[error(transparent)]
     Agent(#[from] mitosis::AgentError),
+    #[error("the agent could not finish: {0}")]
+    Unfinished(String),
     #[error("serving the tools of the machine: {0}")]
     Tools(#[source] io::Error),
     #[error("finding this program: {0}")]
@@ -209,14 +230,7 @@ fn main() -> ExitCode {
             program.program(),
         ),
         Command::Exec { name, program } => exec(&name, program),
-        Command::Agent {
-            name,
-            task,
-            place,
-            model,
-            timeout,
-            claude,
-        } => agent(&name, &task, &place, model.as_deref(), timeout, &claude),
+        Command::Agent(args) => agent(&args),
         Command::Mcp { name, place } => mcp(name, &place),
         Command::Machine => machine(),
     };
@@ -236,10 +250,10 @@ fn main() -> ExitCode {
 
 /// Arranca sin disco, canal ni red y cuenta lo que tarda en apagarse desde que se empieza a crear.
 fn boot(args: &MachineArgs) -> Result<u8, Error> {
-    let kernel = read(&args.kernel)?;
-    let initramfs = Initramfs::with_init(&read(&args.init)?)?.finish()?;
+    let kernel = read(&args.linux.kernel)?;
+    let initramfs = Initramfs::with_init(&read(&args.linux.init)?)?.finish()?;
     let config = Config {
-        memory: args.memory_size(),
+        memory: args.linux.memory_size(),
         disk: None,
         vsock: None,
         net: None,
@@ -247,7 +261,7 @@ fn boot(args: &MachineArgs) -> Result<u8, Error> {
     let start = Instant::now();
     let host = Host::open()?;
     mt_vm::enclose().map_err(mt_vm::Error::from)?;
-    let command_line = args.command_line();
+    let command_line = args.linux.command_line();
     let mut machine = Machine::linux(
         &host,
         config,
@@ -282,24 +296,19 @@ fn exec(name: &str, program: ProgramArgs) -> Result<u8, Error> {
     execute(Names::of_user()?.connect(name)?, program)
 }
 
-fn agent(
-    name: &str,
-    task: &str,
-    place: &PlaceArgs,
-    model: Option<&str>,
-    timeout: Option<u64>,
-    claude: &Path,
-) -> Result<u8, Error> {
+fn agent(args: &AgentArgs) -> Result<u8, Error> {
     // Antes de gastar nada: sin máquina, el agente no tendría qué hacer.
-    drop(Names::of_user()?.connect(name)?);
+    drop(Names::of_user()?.connect(&args.name)?);
     let agent = Agent {
-        program: claude,
+        program: &args.claude,
         mitosis: &std::env::current_exe().map_err(Error::Itself)?,
-        machine: name,
-        directory: &place.directory,
-        model,
+        machine: &args.name,
+        directory: &args.place.directory,
+        model: args.model.as_deref(),
+        budget: args.budget,
     };
-    println!("{}", agent.work(task, timeout.map(Duration::from_secs))?);
+    let report = agent.work(&args.task, args.timeout.map(Duration::from_secs))?;
+    println!("{}", report.answer.map_err(Error::Unfinished)?);
     Ok(0)
 }
 
@@ -319,17 +328,19 @@ fn machine() -> Result<u8, Error> {
 }
 
 impl MachineArgs {
-    /// En bytes.
-    fn memory_size(&self) -> u64 {
-        self.memory << 20
-    }
-
     fn limit(&self) -> Option<Duration> {
         self.timeout.map(Duration::from_secs)
     }
 
     fn timed_out(&self) -> Error {
         Error::TimedOut(self.timeout.unwrap_or_default())
+    }
+}
+
+impl LinuxArgs {
+    /// En bytes.
+    fn memory_size(&self) -> u64 {
+        self.memory << 20
     }
 
     fn command_line(&self) -> String {

@@ -14,7 +14,7 @@ mod supervisor;
 mod tools;
 mod worker;
 
-pub use agent::{Agent, AgentError};
+pub use agent::{Agent, AgentError, Report};
 pub use allow::{AllowList, Destination, DestinationError};
 pub use console::Console;
 pub use control::ControlError;

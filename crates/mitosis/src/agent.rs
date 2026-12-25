@@ -48,8 +48,16 @@ pub enum AgentError {
     TimedOut(Duration),
     #[error("the agent left without an answer")]
     Vanished,
-    #[error("the agent could not finish: {0}")]
-    Failed(String),
+}
+
+/// Cómo acabó un agente que llegó a trabajar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    /// Lo que contestó o, si no pudo acabar, por qué. Sin caracteres de control.
+    pub answer: Result<String, String>,
+    /// En dólares, a precio de API, según Claude Code. Con una suscripción no se cobra, pero mide el cupo.
+    pub cost: Option<f64>,
+    pub turns: Option<u64>,
 }
 
 /// Un agente que solo puede actuar dentro de una máquina con nombre.
@@ -64,11 +72,14 @@ pub struct Agent<'a> {
     /// Carpeta de dentro en la que trabaja.
     pub directory: &'a str,
     pub model: Option<&'a str>,
+    /// Tope de gasto, en dólares. Lo cuenta Claude Code entre un turno y el siguiente, así que el último puede
+    /// pasarse.
+    pub budget: Option<f64>,
 }
 
 enum Event {
     Caged(Result<(), AgentError>),
-    Finished(Result<String, AgentError>),
+    Finished(Report),
 }
 
 /// Al soltarlo no queda nada en marcha.
@@ -82,13 +93,23 @@ impl Drop for Process {
 }
 
 impl Agent<'_> {
-    /// Le da el encargo y espera a lo que conteste, sin caracteres de control.
-    pub fn work(&self, task: &str, limit: Option<Duration>) -> Result<String, AgentError> {
+    /// Le da el encargo y espera a que acabe.
+    pub fn work(&self, task: &str, limit: Option<Duration>) -> Result<Report, AgentError> {
         let end = limit.map(|limit| (limit, Instant::now() + limit));
         // Vacía: un `@fichero` en el encargo se lee sin pasar por ninguna herramienta, y solo alcanza la
         // carpeta de trabajo.
         let folder = tempfile::tempdir().map_err(AgentError::Folder)?;
-        let mut child = Command::new(self.program)
+        let failed = |source| AgentError::Start {
+            program: self.program.to_owned(),
+            source,
+        };
+        // Una ruta relativa lo es a nuestra carpeta y no a la suya. Un nombre suelto se busca en el `PATH`.
+        let program = if self.program.components().count() > 1 {
+            std::path::absolute(self.program).map_err(failed)?
+        } else {
+            self.program.to_owned()
+        };
+        let mut child = Command::new(program)
             .args(self.arguments())
             .current_dir(folder.path())
             .env_clear()
@@ -100,10 +121,7 @@ impl Agent<'_> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|source| AgentError::Start {
-                program: self.program.to_owned(),
-                source,
-            })?;
+            .map_err(failed)?;
         let (input, output) = (child.stdin.take(), child.stdout.take());
         let _process = Process(child);
         let (Some(input), Some(output)) = (input, output) else {
@@ -128,10 +146,10 @@ impl Agent<'_> {
                     caged = true;
                 }
                 // Sin haber dicho qué tiene no se da nada por bueno.
-                (Ok(Event::Finished(Ok(_))), _) if !caged => {
+                (Ok(Event::Finished(Report { answer: Ok(_), .. })), _) if !caged => {
                     return Err(AgentError::NotCaged("it never said what it has".to_owned()));
                 }
-                (Ok(Event::Finished(result)), _) => return result,
+                (Ok(Event::Finished(report)), _) => return Ok(report),
                 (Err(RecvTimeoutError::Timeout), Some((limit, _))) => {
                     return Err(AgentError::TimedOut(limit));
                 }
@@ -176,6 +194,10 @@ impl Agent<'_> {
         if let Some(model) = self.model {
             arguments.extend(["--model", model]);
         }
+        let budget = self.budget.map(|budget| budget.to_string());
+        if let Some(budget) = &budget {
+            arguments.extend(["--max-budget-usd", budget]);
+        }
         // Al final: `--allowedTools` y `--mcp-config` se comen todo lo que no empiece por un guion.
         arguments.push("--print");
         arguments.into_iter().map(OsString::from).collect()
@@ -209,17 +231,18 @@ fn read_event(message: &Value) -> Option<Event> {
         ("system", Some("init")) => Some(Event::Caged(check(message))),
         ("result", kind) => {
             let text = readable(message["result"].as_str().unwrap_or_default().as_bytes());
-            Some(Event::Finished(
-                if message["is_error"] == false && kind == Some("success") {
-                    Ok(text)
-                } else if text.is_empty() {
-                    Err(AgentError::Failed(readable(
-                        kind.unwrap_or("no reason").as_bytes(),
-                    )))
-                } else {
-                    Err(AgentError::Failed(text))
-                },
-            ))
+            let answer = if message["is_error"] == false && kind == Some("success") {
+                Ok(text)
+            } else if text.is_empty() {
+                Err(readable(kind.unwrap_or("no reason").as_bytes()))
+            } else {
+                Err(text)
+            };
+            Some(Event::Finished(Report {
+                answer,
+                cost: message["total_cost_usd"].as_f64(),
+                turns: message["num_turns"].as_u64(),
+            }))
         }
         _ => None,
     }
@@ -258,7 +281,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     /// Un programa que hace de Claude Code: `script` es lo que dice y hace.
-    fn pretend(script: &str, limit: Duration) -> Result<String, AgentError> {
+    fn pretend(script: &str, limit: Duration) -> Result<Report, AgentError> {
         let folder = tempfile::tempdir().unwrap();
         let program = folder.path().join("claude");
         fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -269,6 +292,7 @@ mod tests {
             machine: "box",
             directory: "/work",
             model: None,
+            budget: None,
         };
         // Otra prueba puede estar lanzando un proceso con el fichero aún abierto para escribir.
         loop {
@@ -290,8 +314,7 @@ mod tests {
         )
     }
 
-    const DONE: &str =
-        r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"done\u001b[2J"}'"#;
+    const DONE: &str = r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"done\u001b[2J","total_cost_usd":0.25,"num_turns":3}'"#;
 
     #[test]
     fn a_caged_agent_gets_the_task_and_answers() {
@@ -299,7 +322,12 @@ mod tests {
             r#"[ "$(cat)" = "do it" ] || exit 1; {}; {DONE}"#,
             init("", "")
         );
-        assert_eq!(pretend(&script, LIMIT).unwrap(), "done[2J");
+        let report = Report {
+            answer: Ok("done[2J".to_owned()),
+            cost: Some(0.25),
+            turns: Some(3),
+        };
+        assert_eq!(pretend(&script, LIMIT).unwrap(), report);
     }
 
     #[test]
@@ -328,10 +356,9 @@ mod tests {
     #[test]
     fn failures_and_silence_are_told_apart() {
         let failed = r#"echo '{"type":"result","subtype":"error_max_turns","is_error":true}'"#;
-        match pretend(&format!("{}; {failed}", init("", "")), LIMIT) {
-            Err(AgentError::Failed(reason)) => assert_eq!(reason, "error_max_turns"),
-            other => panic!("{other:?}"),
-        }
+        let report = pretend(&format!("{}; {failed}", init("", "")), LIMIT).unwrap();
+        assert_eq!(report.answer, Err("error_max_turns".to_owned()));
+        assert_eq!(report.cost, None);
         let result = pretend("echo nonsense", LIMIT);
         assert!(matches!(result, Err(AgentError::Vanished)), "{result:?}");
         let result = pretend("exec sleep 60", Duration::from_millis(200));

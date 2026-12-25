@@ -48,7 +48,7 @@ pub fn run(
         None => (None, None),
     };
     let limits = limited.then(|| Limits {
-        memory: args.memory_size() + OVERHEAD,
+        memory: args.linux.memory_size() + OVERHEAD,
         room: 0,
         cpus: CPUS,
     });
@@ -57,12 +57,12 @@ pub fn run(
         supervisor = supervisor.reaching(Arc::new(AllowList::new(allow)));
     }
     let machine = supervisor.boot(Boot {
-        kernel: &args.kernel,
-        init: &args.init,
+        kernel: &args.linux.kernel,
+        init: &args.linux.init,
         disk,
-        memory: args.memory_size(),
-        command_line: &args.command_line(),
-        verbose: args.verbose,
+        memory: args.linux.memory_size(),
+        command_line: &args.linux.command_line(),
+        verbose: args.linux.verbose,
     })?;
     let machine = Arc::new(machine);
     let request = match program {
