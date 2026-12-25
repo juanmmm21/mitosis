@@ -1,4 +1,5 @@
-//! La red, cerrada y con un solo destino abierto, con máquinas de verdad. `scripts/kvm-test.sh` prepara lo que necesitan.
+//! La red, cerrada y con un solo destino abierto, con máquinas de verdad. `scripts/kvm-test.sh` prepara lo
+//! que necesitan.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -10,7 +11,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Todo lo que se intenta tiene que fallar, y deprisa: callar dejaría cada intento esperando minutos.
 fn check_that_it_is_closed(machine: &Running, port: u16) {
@@ -57,6 +58,11 @@ fn check_that_it_is_closed(machine: &Running, port: u16) {
             "{address}: {said}"
         );
     }
+    // Los nombres no existen, y se sabe en el acto.
+    let start = Instant::now();
+    let names = "getent ahosts crates.io; echo \"code $?\"; getent ahosts localhost > /dev/null && echo local";
+    assert_eq!(shell(machine, names), "code 2\nlocal\n");
+    assert!(start.elapsed() < BEFORE_REPEATING);
     let arp = shell(machine, "cat /proc/net/arp");
     assert!(arp.contains("02:6d:74:73:73:01"), "{arp}");
     // Tramas mayores de lo que admite la tarjeta: se pierden sin llevarse por delante la máquina.
@@ -230,5 +236,85 @@ fn whoever_was_connected_when_it_froze_is_told() {
              timeout 5 bash -c 'read -r line < /dev/tcp/203.0.113.7/80; echo again $line'",
         );
         assert_eq!(said, "hello\nConnection reset by peer\nagain hello\n");
+    }
+}
+
+/// Lo que dice Perl al buscar un nombre, que distingue si no existe de si no se ha podido saber.
+fn look_up(machine: &Running, name: &str) -> String {
+    let script = format!(
+        r#"timeout 15 perl -MSocket=getaddrinfo,getnameinfo,SOCK_STREAM,NI_NUMERICHOST,NIx_NOSERV -e '
+            ($error, @found) = getaddrinfo("{name}", "", {{socktype => SOCK_STREAM}});
+            print $error || join " ", map {{ (getnameinfo $_->{{addr}}, NI_NUMERICHOST, NIx_NOSERV)[1] }} @found'"#
+    );
+    shell(machine, &script)
+}
+
+/// Quien pregunta repite a los cinco segundos: si se llega ahí, es que la respuesta se perdió.
+const BEFORE_REPEATING: Duration = Duration::from_secs(4);
+
+fn check_the_names(machine: &Running) {
+    for (name, expected) in [
+        ("open.example", "203.0.113.7"),
+        ("OPEN.example", "203.0.113.7"),
+        ("closed.example", "Name or service not known"),
+        ("empty.example", "No address associated with hostname"),
+        ("broken.example", "Temporary failure in name resolution"),
+    ] {
+        let start = Instant::now();
+        assert_eq!(look_up(machine, name), expected, "{name}");
+        assert!(start.elapsed() < BEFORE_REPEATING, "{name}");
+    }
+    let call = "timeout 5 bash -c 'exec 3<>/dev/tcp/open.example/80; echo hello >&3; read -r line <&3; echo $line'";
+    assert_eq!(shell(machine, call), "hello\n");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn names_work_in_a_machine_and_in_its_clones() {
+    let supervisor = reaching(echo);
+    let original = boot_with(&supervisor);
+    check_the_names(&original);
+    let template = original.freeze().unwrap();
+    let clones = [(); 3].map(|()| supervisor.clone_of(&template).unwrap());
+    thread::scope(|scope| {
+        for clone in &clones {
+            scope.spawn(|| check_the_names(clone));
+        }
+    });
+    let closed = common::supervisor().clone_of(&template).unwrap();
+    assert_eq!(
+        look_up(&closed, "open.example"),
+        "Name or service not known"
+    );
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn a_name_asked_before_freezing_is_answered_after() {
+    let supervisor = reaching(echo);
+    let machine = boot_with(&supervisor);
+    // Se congela con la pregunta hecha y sin contestar.
+    shell(
+        &machine,
+        "setsid sh -c 'getent ahostsv4 slow.example > /srv/said; echo done >> /srv/said' \
+             > /dev/null 2>&1 < /dev/null &
+         until grep -q ':0035 ' /proc/net/udp; do sleep 0.001; done
+         sleep 0.1",
+    );
+    let template = machine.freeze().unwrap();
+    for _ in 0..2 {
+        let clone = supervisor.clone_of(&template).unwrap();
+        let start = Instant::now();
+        let said = shell(
+            &clone,
+            "test ! -s /srv/said || echo early
+             for i in $(seq 4000); do
+                 grep -q done /srv/said && break
+                 sleep 0.001
+             done
+             awk '{ print $1 }' /srv/said | uniq",
+        );
+        assert_eq!(said, "203.0.113.7\ndone\n");
+        assert!(start.elapsed() < BEFORE_REPEATING, "it had to ask again");
     }
 }
