@@ -395,6 +395,32 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_program_that_reads_late_gets_it_all() {
+        let input = Some(vec![7; 1_000_000]);
+        let (status, stdout, _) = execute(shell("sleep 0.3; wc -c"), input).unwrap();
+        assert_eq!(
+            (status, stdout.trim_ascii()),
+            (ExitStatus::Code(0), &b"1000000"[..])
+        );
+    }
+
+    #[test]
+    fn hanging_up_with_input_still_waiting_kills_the_program() {
+        let (mut stream, handle) = agent();
+        let start = Instant::now();
+        let command = ToGuest::Run(shell("exec sleep 30"));
+        write_message(&mut stream, &command).unwrap();
+        // Más de lo que cabe en la tubería: con esto pendiente, el agente ya no lee del canal.
+        for _ in 0..3 {
+            write_message(&mut stream, &ToGuest::Input(vec![7; CHUNK_SIZE])).unwrap();
+        }
+        thread::sleep(Duration::from_millis(100));
+        drop(stream);
+        handle.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
     fn background_processes_do_not_hold_the_answer() {
         let start = Instant::now();
         let (status, stdout, _) = execute(shell("sleep 5 & echo first"), None).unwrap();
