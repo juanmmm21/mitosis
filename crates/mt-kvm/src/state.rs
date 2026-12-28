@@ -289,6 +289,8 @@ mod tests {
         };
         assert_eq!(indices(after), indices(before));
 
+        assert_ne!(chips.clock.clock, 0, "the clock starts again from zero");
+        assert_ne!(before.events.flags & sys::EVENTS_VALID_NMI_PENDING, 0);
         // La pausa entre guardar y restaurar no cuenta, y ningún reloj va hacia atrás.
         let nanoseconds = other_chips
             .clock

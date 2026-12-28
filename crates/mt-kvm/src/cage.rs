@@ -478,6 +478,7 @@ mod tests {
     fn live() -> io::Result<()> {
         let layer = tempfile::tempfile()?;
         let pages = PageMap::open().map_err(io::Error::other)?;
+        share_one_heap().map_err(io::Error::other)?;
         enclose_thread().map_err(io::Error::other)?;
 
         layer.write_all_at(b"mine", 0)?;
@@ -494,6 +495,13 @@ mod tests {
         for thread in threads {
             thread.join().map_err(|_| io::Error::other("a thread"))?;
         }
+        // Trozos pequeños, que salen del montón: al soltarlos, encoge.
+        let small = std::thread::spawn(|| (0..4000).map(|_| vec![7u8; 10_000]).collect::<Vec<_>>());
+        let small = small.join().map_err(|_| io::Error::other("a thread"))?;
+        assert_eq!(small.len(), 4000);
+        std::thread::spawn(move || drop(small))
+            .join()
+            .map_err(|_| io::Error::other("a thread"))?;
         // Que un fallo nuestro se pueda leer antes de acabar.
         let failure = std::thread::spawn(|| panic!("on purpose")).join();
         assert!(failure.is_err());
@@ -595,6 +603,26 @@ mod tests {
             let caged = start(Walls::All, attempt, &[]);
             assert_eq!(caged.signal(), Some(libc::SIGSYS), "{attempt}");
         }
+    }
+
+    /// Creer que hay menos de lo que hay encerraría peor sin que nada más lo notara.
+    #[test]
+    fn landlock_is_at_least_what_the_kernel_brings() {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+        let mut numbers = release.split(|c: char| !c.is_ascii_digit());
+        let mut next = || numbers.next().unwrap().parse::<u32>().unwrap();
+        let kernel = (next(), next());
+        let known = [
+            ((5, 13), 1),
+            ((5, 19), 2),
+            ((6, 2), 3),
+            ((6, 7), 4),
+            ((6, 10), 5),
+            ((6, 12), 6),
+        ];
+        let expected = known.iter().rev().find(|(since, _)| *since <= kernel);
+        let version = landlock_version().unwrap();
+        assert!(version >= expected.unwrap().1, "{version} on {release}");
     }
 
     /// Pedirle a un kernel lo que no conoce lo rechaza entero, y pedirle de menos deja algo abierto.
