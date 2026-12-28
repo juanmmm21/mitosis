@@ -10,6 +10,7 @@ use std::path::Path;
 
 const ROOT_DEVICE: &str = "/dev/vda";
 const NEW_ROOT: &str = "/newroot";
+const HOSTS_FILE: &str = "/etc/hosts";
 const HOSTS: &str = "127.0.0.1 localhost\n::1 localhost\n";
 
 #[derive(Debug, thiserror::Error)]
@@ -66,7 +67,7 @@ pub fn prepare() -> Result<bool, SetupError> {
     }
 
     if has_disk {
-        ensure_hosts()?;
+        ensure_hosts(Path::new(HOSTS_FILE))?;
     }
     identity::prepare()?;
     network::prepare()?;
@@ -97,12 +98,32 @@ fn switch_root() -> Result<(), SetupError> {
 }
 
 /// Las imágenes que salen de Docker traen `/etc/hosts` vacío: lo pone Docker al arrancar.
-fn ensure_hosts() -> Result<(), SetupError> {
-    let path = Path::new("/etc/hosts");
+fn ensure_hosts(path: &Path) -> Result<(), SetupError> {
     if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0) {
         return Ok(());
     }
-    std::fs::create_dir_all("/etc")
+    path.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::write(path, HOSTS))
-        .context(|| "writing /etc/hosts".to_owned())
+        .context(|| format!("writing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_filled_in_only_if_there_are_none() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("etc/hosts");
+        let read = || std::fs::read_to_string(&path).unwrap();
+        ensure_hosts(&path).unwrap();
+        assert_eq!(read(), HOSTS, "there was no file");
+        std::fs::write(&path, "").unwrap();
+        ensure_hosts(&path).unwrap();
+        assert_eq!(read(), HOSTS, "it was empty");
+        std::fs::write(&path, "10.0.0.1 mine\n").unwrap();
+        ensure_hosts(&path).unwrap();
+        assert_eq!(read(), "10.0.0.1 mine\n");
+    }
 }

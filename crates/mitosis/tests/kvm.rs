@@ -58,6 +58,29 @@ fn the_system_inside_is_usable() {
 
 #[test]
 #[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn the_kernel_file_systems_are_mounted_with_care() {
+    let output = run_script("cat /proc/mounts");
+    let mounts = text(&output.stdout);
+    for (path, flags) in [
+        ("/proc", &["nosuid", "nodev", "noexec"][..]),
+        ("/sys", &["nosuid", "nodev", "noexec"]),
+        ("/run", &["nosuid", "nodev"]),
+        ("/dev/shm", &["nosuid", "nodev"]),
+        ("/dev/pts", &["nosuid", "noexec"]),
+        ("/dev", &["nosuid"]),
+    ] {
+        let mut lines = mounts
+            .lines()
+            .map(|line| line.split(' ').collect::<Vec<_>>());
+        let mount = lines.find(|fields| fields[1] == path);
+        let mount = mount.unwrap_or_else(|| panic!("no {path} in {mounts}"));
+        let options: Vec<_> = mount[3].split(',').collect();
+        assert!(flags.iter().all(|flag| options.contains(flag)), "{mount:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
 fn what_a_machine_writes_is_gone_with_it() {
     let written = run_script("echo mine > /etc/mark && sync && cat /etc/mark");
     assert_eq!(text(&written.stdout), "mine\n");
