@@ -432,6 +432,81 @@ mod tests {
     }
 
     #[test]
+    fn it_tells_a_driver_what_it_is() {
+        let ram = Ram::new(0x1000);
+        let mut mmio = Mmio::new(Shout::default());
+        assert_eq!(get(&mmio, register::VENDOR_ID), VENDOR);
+        for (select, features) in [(0, 1 << 5), (1, 1), (2, 0)] {
+            set(&mut mmio, &ram, register::DEVICE_FEATURES_SELECT, select);
+            assert_eq!(get(&mmio, register::DEVICE_FEATURES), features);
+        }
+        // Sin memoria compartida, su longitud es -1; lo que no existe se lee como cero.
+        for offset in register::SHARED_MEMORY.step_by(4) {
+            assert_eq!(get(&mmio, offset), u32::MAX);
+        }
+        assert_eq!(get(&mmio, 0x18), 0);
+    }
+
+    #[test]
+    fn what_was_agreed_cannot_be_changed_later() {
+        let ram = Ram::new(0x1000);
+        let mut mmio = Mmio::new(Shout::default());
+        assert!(negotiate(&mut mmio, &ram, 1 << 5, 1));
+        for (select, value) in [(0, 1 << 6), (1, 0)] {
+            set(&mut mmio, &ram, register::DRIVER_FEATURES_SELECT, select);
+            set(&mut mmio, &ram, register::DRIVER_FEATURES, value);
+        }
+        assert_eq!(mmio.state.driver_features, 1 << 32 | 1 << 5);
+    }
+
+    #[test]
+    fn each_half_of_an_address_goes_to_its_place() {
+        let ram = Ram::new(0x1000);
+        let mut mmio = Mmio::new(Shout::default());
+        for (offset, address) in [
+            (register::QUEUE_DESCRIPTORS, 0x1111_2222_3333_4444u64),
+            (register::QUEUE_AVAILABLE, 0x5555_6666_7777_8888),
+            (register::QUEUE_USED, 0x9999_aaaa_bbbb_cccc),
+        ] {
+            // La mitad baja, dos veces: la segunda sustituye a la primera.
+            set(&mut mmio, &ram, offset, u32::MAX);
+            set(&mut mmio, &ram, offset + 4, (address >> 32) as u32);
+            set(&mut mmio, &ram, offset, address as u32);
+        }
+        let queue = &mmio.state.queues[0];
+        assert_eq!(
+            (queue.descriptors, queue.available, queue.used),
+            (
+                0x1111_2222_3333_4444,
+                0x5555_6666_7777_8888,
+                0x9999_aaaa_bbbb_cccc
+            )
+        );
+    }
+
+    #[test]
+    fn nothing_moves_until_the_driver_is_ready() {
+        let ram = Ram::new(0x1_0000);
+        let mut mmio = Mmio::new(Shout::default());
+        negotiate(&mut mmio, &ram, 0, 1);
+        second_queue(&mut mmio, &ram);
+        let mut calls = 0;
+        let mut service = |mmio: &mut Mmio<Shout>| {
+            mmio.service(|_, _| {
+                calls += 1;
+                Ok((true, calls))
+            })
+        };
+        assert_eq!(service(&mut mmio), Ok((false, 0)));
+        set(&mut mmio, &ram, register::STATUS, 0xf);
+        assert_eq!(service(&mut mmio), Ok((true, 1)));
+        // Un aviso de una cola sin configurar, o que no existe.
+        for queue in [0, 2, u32::MAX] {
+            assert!(!set(&mut mmio, &ram, register::QUEUE_NOTIFY, queue));
+        }
+    }
+
+    #[test]
     fn unknown_or_missing_features_are_refused() {
         let ram = Ram::new(0x1000);
         let mut mmio = Mmio::new(Shout::default());
@@ -494,6 +569,8 @@ mod tests {
         second_queue(&mut mmio, &ram);
         let restore = |state, ram: &Ram| Mmio::restore(Shout::default(), state, ram).map(|_| ());
         assert_eq!(restore(mmio.save(), &ram), Ok(()));
+        let untouched = Mmio::new(Shout::default()).save();
+        assert_eq!(restore(untouched, &ram), Ok(()));
         let smaller = Ram::new(0x1000);
         assert!(matches!(
             restore(mmio.save(), &smaller),

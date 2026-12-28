@@ -342,6 +342,7 @@ mod tests {
         let mut queue = driver.device_queue(&ram);
         driver.add(&ram, &[(0x5000, 1)], &[]);
         let chain = queue.pop(&ram).unwrap().unwrap();
+        assert!(!chain.readable.is_empty() && chain.writable.is_empty());
         queue.put_back(chain.clone());
         assert_eq!(queue.pop(&ram).unwrap(), Some(chain));
     }
@@ -378,6 +379,62 @@ mod tests {
         );
         assert!(matches!(one((0xffff, 2, 0, 0)), QueueError::Address(_)));
         assert!(matches!(one((u64::MAX, 2, 0, 0)), QueueError::Address(_)));
+    }
+
+    #[test]
+    fn the_rings_have_to_fit_to_the_last_byte() {
+        const END: u64 = 0x1000;
+        let ram = Ram::new(END as usize);
+        let enable = |change: &dyn Fn(&mut Queue)| {
+            let mut queue = Queue::new(16);
+            queue.size = 8;
+            (queue.descriptors, queue.available, queue.used) = (0, 0x200, 0x400);
+            change(&mut queue);
+            let result = queue.enable(&ram);
+            assert_eq!(queue.is_ready(), result.is_ok());
+            result
+        };
+        // Con ocho huecos, lo que ocupa cada anillo según el estándar.
+        assert_eq!(enable(&|queue| queue.descriptors = END - 128), Ok(()));
+        assert_eq!(enable(&|queue| queue.available = END - 20), Ok(()));
+        assert_eq!(enable(&|queue| queue.used = END - 68), Ok(()));
+        for beyond in [
+            enable(&|queue| queue.descriptors = END - 112),
+            enable(&|queue| queue.available = END - 18),
+            enable(&|queue| queue.used = END - 64),
+        ] {
+            assert!(matches!(beyond, Err(QueueError::Address(_))), "{beyond:?}");
+        }
+        for (crooked, address) in [
+            (enable(&|queue| queue.descriptors = 8), 8),
+            (enable(&|queue| queue.available = 1), 1),
+            (enable(&|queue| queue.used = 2), 2),
+        ] {
+            assert_eq!(crooked, Err(QueueError::Alignment(address)));
+        }
+        assert_eq!(enable(&|queue| queue.size = 16), Ok(()));
+        for size in [0, 3, 12, 32, 1 << 31] {
+            let refused = enable(&|queue| queue.size = size);
+            assert_eq!(refused, Err(QueueError::Size(size)));
+        }
+    }
+
+    #[test]
+    fn a_chain_cannot_be_longer_than_its_length_can_tell() {
+        const PART: u32 = 1 << 30;
+        // Nadie la toca, así que no se llega a gastar.
+        let ram = Ram::new(PART as usize);
+        let pop = |last: u32| {
+            let mut driver = Driver::new(&ram, 0x1000, 8);
+            let mut queue = driver.device_queue(&ram);
+            driver.add(&ram, &[(0, PART); 2], &[(0, PART), (0, last)]);
+            queue.pop(&ram).map(|chain| {
+                let chain = chain.unwrap();
+                chain.readable.len() + chain.writable.len()
+            })
+        };
+        assert_eq!(pop(PART - 1), Ok(u64::from(u32::MAX)));
+        assert_eq!(pop(PART), Err(QueueError::TooLong));
     }
 
     #[test]
