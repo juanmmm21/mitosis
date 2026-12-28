@@ -189,3 +189,19 @@ fn read(name: &'static str, file: OwnedFd, limit: u64) -> Result<Vec<u8>, StartE
     }
     Ok(contents)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn a_file_has_to_fit() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"kernel").unwrap();
+        let open = || OwnedFd::from(File::open(file.path()).unwrap());
+        assert_eq!(read("kernel", open(), 6).unwrap(), b"kernel");
+        let result = read("kernel", open(), 5);
+        assert!(matches!(result, Err(StartError::TooLarge("kernel"))));
+    }
+}

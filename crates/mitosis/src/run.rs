@@ -175,3 +175,15 @@ fn write(mut output: impl Write, data: &[u8]) -> io::Result<()> {
 fn into_bytes(values: Vec<OsString>) -> Vec<Vec<u8>> {
     values.into_iter().map(OsString::into_vec).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_go_as_they_came() {
+        let odd = OsString::from_vec(vec![0xff, b' ']);
+        let values = into_bytes(vec!["echo".into(), odd]);
+        assert_eq!(values, [&b"echo"[..], &[0xff, b' ']]);
+    }
+}

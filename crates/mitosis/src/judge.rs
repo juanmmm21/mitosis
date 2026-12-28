@@ -144,8 +144,9 @@ mod tests {
             one(3, (1, 0), 0, 1, false),
             one(4, (6, 0), 0, 9, true),
             one(5, (0, 6), 0, 3, true),
+            one(6, (0, 7), 0, 1, true),
         ];
-        assert_eq!(order(judged), [5, 4, 2, 1]);
+        assert_eq!(order(judged), [5, 4, 6, 2, 1]);
         assert!(order(Vec::new()).is_empty());
     }
 }

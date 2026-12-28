@@ -48,3 +48,24 @@ fn apply(machine: &Running, patch: &Patch) -> Result<(), ProjectError> {
     })?;
     applied.map(drop).map_err(ProjectError::Fit)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_ending_well_is_passing() {
+        for (outcome, expected) in [
+            (Ok(ExitStatus::Code(0)), true),
+            (Ok(ExitStatus::Code(1)), false),
+            (Ok(ExitStatus::Signal(0)), false),
+            (Err(ProjectError::PatchTooLarge(0)), false),
+        ] {
+            let trial = Trial {
+                outcome,
+                output: String::new(),
+            };
+            assert_eq!(trial.passed(), expected, "{trial:?}");
+        }
+    }
+}

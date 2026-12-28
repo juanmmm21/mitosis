@@ -428,3 +428,55 @@ fn save(folder: &Path, number: u32, attempt: &Attempt) -> Result<(), Error> {
         _ => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cli, Command};
+    use clap::Parser;
+
+    const MIB: u64 = 1 << 20;
+
+    fn race(options: &[&str]) -> RaceArgs {
+        let base = [
+            "mitosis", "race", "fix it", "--test", "true", "--budget", "1",
+        ];
+        let files = [
+            "--output", "o", "--kernel", "k", "--init", "i", "--disk", "d",
+        ];
+        let arguments = base.iter().chain(&files).chain(options);
+        match Cli::try_parse_from(arguments).unwrap().command {
+            Command::Race(arguments) => *arguments,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_family_has_room_for_its_template_and_every_clone() {
+        let options = ["--memory", "1024", "--agents", "3", "--cpus", "2"];
+        let limits = race(&[&options[..], &["--room", "200"]].concat()).limits();
+        assert_eq!(limits.room, 200 * MIB);
+        assert_eq!(limits.memory, (1024 + 3 * (200 + 64) + 128) * MIB);
+        assert_eq!(limits.cpus, 4);
+        // Un clon no puede escribir más que su RAM.
+        assert_eq!(race(&options).room(), 1024 * MIB);
+        let huge = u64::MAX.to_string();
+        let race = race(&[&options[..], &["--room", &huge]].concat());
+        assert_eq!(race.room(), 1024 * MIB);
+    }
+
+    #[test]
+    fn patches_of_another_time_are_not_overwritten() {
+        let folder = tempfile::tempdir().unwrap();
+        let output = folder.path().join("new/patches");
+        claim(&output).unwrap();
+        claim(&output).unwrap();
+        fs::write(patch_path(&output, 1), "patch").unwrap();
+        assert!(output.join("1.patch").exists());
+        let result = claim(&output);
+        assert!(matches!(
+            result,
+            Err(Error::Race(RaceError::OutputInUse(_)))
+        ));
+    }
+}
