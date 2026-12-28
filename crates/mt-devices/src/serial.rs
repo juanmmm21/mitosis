@@ -172,6 +172,46 @@ mod tests {
     }
 
     #[test]
+    fn registers_read_back_what_the_chip_keeps() {
+        let mut serial = Serial::new(Vec::new());
+        for (register, written, read) in [
+            (INTERRUPT_ENABLE, 0xfd, 0x0d),
+            (LINE_CONTROL, 0x1b, 0x1b),
+            (MODEM_CONTROL, 0xeb, 0x0b),
+            (SCRATCH, 0xa5, 0xa5),
+            (LINE_STATUS, 0, 0x60),
+            (MODEM_STATUS, 0, 0xb0),
+            (INTERRUPT_ID, 0x07, 0xc1),
+            (INTERRUPT_ID, 0x06, 0x01),
+        ] {
+            assert!(!serial.write(register, written).unwrap());
+            assert_eq!(serial.read(register), read, "register {register}");
+        }
+        assert_eq!(serial.read(DATA), 0);
+    }
+
+    #[test]
+    fn each_looped_signal_comes_back_on_its_own_line() {
+        let mut serial = Serial::new(Vec::new());
+        for (output, input) in [(0, 0), (1, 0x20), (2, 0x10), (4, 0x40), (8, 0x80)] {
+            serial.write(MODEM_CONTROL, MCR_LOOPBACK | output).unwrap();
+            assert_eq!(serial.read(MODEM_STATUS), input, "output {output}");
+        }
+    }
+
+    #[test]
+    fn only_the_transmit_interrupt_is_raised() {
+        let mut serial = Serial::new(Vec::new());
+        assert!(!serial.write(INTERRUPT_ENABLE, 0x0d).unwrap());
+        assert!(serial.write(INTERRUPT_ENABLE, 0x0f).unwrap());
+        assert_eq!(serial.read(INTERRUPT_ID), IIR_TRANSMIT_EMPTY);
+        // Quitar o poner las demás no la repite.
+        assert!(!serial.write(INTERRUPT_ENABLE, 0x02).unwrap());
+        assert!(!serial.write(INTERRUPT_ENABLE, 0x03).unwrap());
+        assert_eq!(serial.read(INTERRUPT_ID), IIR_NONE);
+    }
+
+    #[test]
     fn transmit_interrupt_is_raised_once_per_byte_and_cleared_by_reading_it() {
         let mut serial = Serial::new(Vec::new());
         assert!(serial.write(INTERRUPT_ENABLE, IER_TRANSMIT_EMPTY).unwrap());

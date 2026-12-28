@@ -318,6 +318,57 @@ mod tests {
         assert!(matches!(small, Err(QueueError::Request(_))));
     }
 
+    #[test]
+    fn it_introduces_itself_as_the_card_it_is() {
+        let device = Net::new(GATEWAY, None).unwrap();
+        assert_eq!(device.id(), 1);
+        // Solo que trae su dirección (bit 5): nada de sumas ni tramas a medias.
+        assert_eq!(device.features(), 0b10_0000);
+        assert_eq!(device.queue_sizes(), [128, 128]);
+        assert_eq!(device.config(), b"\x02mtss\x02");
+    }
+
+    #[test]
+    fn a_notice_wakes_its_thread_and_nothing_else() {
+        let mut guest = Guest::new();
+        assert!(!guest.device.waker().was_called());
+        let interrupt = guest.device.notify(1, &mut guest.queues, &guest.ram);
+        assert_eq!(interrupt, Ok(false));
+        assert!(guest.device.waker().was_called());
+    }
+
+    #[test]
+    fn with_nothing_left_it_goes_to_sleep() {
+        let mut guest = Guest::new();
+        // Sin sitio para la respuesta, la interrupción es por lo que ha mandado.
+        assert!(guest.ask_for_the_gateway().unwrap());
+        let (interrupt, interest) = guest.device.service(&mut guest.queues, &guest.ram).unwrap();
+        assert!(!interrupt);
+        assert!(interest.is_idle());
+    }
+
+    #[test]
+    fn before_freezing_it_attends_what_was_sent() {
+        let mut guest = Guest::new();
+        assert_eq!(guest.device.drain(&mut guest.queues, &guest.ram), Ok(false));
+        let request = gateway::tests::arp_request(GATEWAY);
+        let len = (HEADER_SIZE + request.len()) as u32;
+        let address = TX_BUFFER + HEADER_SIZE as u64;
+        guest.ram.write(address, &request).unwrap();
+        guest.tx.add(&guest.ram, &[(TX_BUFFER, len)], &[]);
+        assert_eq!(guest.device.drain(&mut guest.queues, &guest.ram), Ok(true));
+        assert_eq!(guest.device.waiting.len(), 1);
+    }
+
+    #[test]
+    fn a_driver_that_starts_again_gets_no_old_answers() {
+        let mut guest = Guest::new();
+        guest.ask_for_the_gateway().unwrap();
+        guest.device.reset();
+        assert!(!guest.offer(FULL_BUFFER).unwrap());
+        assert_eq!(guest.rx.take_used(&guest.ram), None);
+    }
+
     proptest! {
         #[test]
         fn any_traffic_is_harmless(

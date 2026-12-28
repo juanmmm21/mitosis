@@ -22,6 +22,12 @@ impl Waker {
         let _ = rustix::io::write(&*self.0, &1u64.to_ne_bytes());
     }
 
+    /// Si alguien lo ha llamado desde la última vez que se miró.
+    #[cfg(test)]
+    pub(crate) fn was_called(&self) -> bool {
+        rustix::io::read(&*self.0, &mut [0; 8]).is_ok()
+    }
+
     /// Los avisos se gastan. Sin `limit`, espera lo que haga falta.
     fn wait(&self, sources: &[(Source, PollFlags)], limit: Option<Duration>) -> io::Result<()> {
         let mut fds = vec![PollFd::from_borrowed_fd(self.0.as_fd(), PollFlags::IN)];

@@ -889,6 +889,100 @@ mod tests {
     }
 
     #[test]
+    fn it_introduces_itself_as_the_channel_it_is() {
+        let (device, _connector) = Vsock::new(PORTS).unwrap();
+        assert_eq!((device.id(), device.features()), (19, 0));
+        assert_eq!(device.queue_sizes(), [128, 128, 8]);
+        assert_eq!(device.config(), 3u64.to_le_bytes());
+    }
+
+    #[test]
+    fn a_refusal_goes_back_to_who_asked() {
+        let mut guest = Guest::new();
+        let mut header = from_agent(OP_DATA, 7777, 0);
+        header.kind = 9;
+        guest.send_raw(header, b"");
+        let packets = guest.receive();
+        let expected = Header {
+            source_cid: HOST_CID,
+            target_cid: GUEST_CID,
+            source_port: 7777,
+            target_port: PORTS.agent,
+            kind: 9,
+            op: OP_RESET,
+            ..Header::default()
+        };
+        assert_eq!(packets, [(expected, Vec::new())]);
+    }
+
+    #[test]
+    fn a_guest_that_stops_sending_still_receives() {
+        let mut guest = Guest::new();
+        guest.announce();
+        let (mut host, port) = guest.connected();
+        guest.send(OP_DATA, port, 0, 0, b"last");
+        guest.send(OP_SHUTDOWN, port, SHUTDOWN_SEND, 0, b"");
+        let mut out = Vec::new();
+        host.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"last");
+        host.write_all(b"still").unwrap();
+        assert_eq!(guest.receive()[0].1, b"still");
+        // Ha dicho que no mandaría más: si lo hace, se le corta.
+        guest.send(OP_DATA, port, 0, 0, b"more");
+        assert_eq!(guest.receive_ops(), [OP_RESET]);
+    }
+
+    #[test]
+    fn a_guest_that_stops_receiving_still_sends() {
+        let mut guest = Guest::new();
+        guest.announce();
+        let (mut host, port) = guest.connected();
+        guest.send(OP_SHUTDOWN, port, SHUTDOWN_RECEIVE, 0, b"");
+        host.write_all(b"nobody hears this").unwrap();
+        assert!(guest.receive().is_empty());
+        guest.send(OP_DATA, port, 0, 0, b"still");
+        let mut out = [0; 8];
+        assert_eq!(host.read(&mut out).unwrap(), 5);
+        assert_eq!(&out[..5], b"still");
+    }
+
+    #[test]
+    fn the_guest_hears_about_room_when_it_asks_or_runs_low() {
+        let mut guest = Guest::new();
+        guest.announce();
+        let (mut host, port) = guest.connected();
+        guest.send(OP_CREDIT_REQUEST, port, 0, 0, b"");
+        let packets = guest.receive();
+        let [(answer, _)] = &packets[..] else {
+            panic!("{packets:?}")
+        };
+        assert_eq!(answer.op, OP_CREDIT_UPDATE);
+        assert_eq!((answer.buffer_size, answer.forwarded), (256 << 10, 0));
+
+        // Un cuarto del sitio, en cuatro veces.
+        let mut buffer = vec![0; 0x4000];
+        for turn in 1..=4 {
+            guest.send(OP_DATA, port, 0, 0, &[1; 0x4000]);
+            host.read_exact(&mut buffer).unwrap();
+            let packets = guest.receive();
+            let told: Vec<u32> = packets.iter().map(|(header, _)| header.forwarded).collect();
+            let expected: &[u32] = if turn == 4 { &[4 * 0x4000] } else { &[] };
+            assert_eq!(told, expected, "turn {turn}");
+        }
+    }
+
+    #[test]
+    fn sending_to_someone_who_left_cuts_the_connection() {
+        let mut guest = Guest::new();
+        guest.announce();
+        let (host, port) = guest.connected();
+        drop(host);
+        guest.send(OP_DATA, port, 0, 0, b"anyone?");
+        assert!(guest.receive_ops().contains(&OP_RESET));
+        assert!(guest.device.connections.is_empty());
+    }
+
+    #[test]
     fn the_guest_credit_is_never_exceeded() {
         let mut guest = Guest::new();
         guest.announce();
@@ -1009,7 +1103,9 @@ mod tests {
         state.next_port = 0;
         assert_eq!(resume(state), Err(QueueError::ForeignState));
         let mut state = saved();
-        state.resets = vec![state.resets[0]; MAX_SAVED_RESETS + 1].into();
+        state.resets = vec![state.resets[0]; MAX_SAVED_RESETS].into();
+        assert_eq!(resume(state.clone()), Ok(()));
+        state.resets.push_back(state.resets[0]);
         assert_eq!(resume(state), Err(QueueError::ForeignState));
     }
 

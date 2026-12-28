@@ -342,7 +342,26 @@ mod tests {
         assert!(disk.read_at(8191, &mut [0; 2]).is_err());
         assert!(disk.write_at(8191, &[0; 2]).is_err());
         assert!(disk.write_at(u64::MAX, &[0; 2]).is_err());
+        // Bloques enteros, que no hace falta leer antes: nada más los pararía.
+        assert!(disk.write_at(8192, &[0; 4096]).is_err());
+        assert!(disk.write_at(4096, &[0; 8192]).is_err());
         assert!(disk.write_at(8192, &[]).is_ok());
+    }
+
+    #[test]
+    fn what_is_waiting_for_the_disk_has_a_limit() {
+        const BLOCK: usize = BLOCK_SIZE as usize;
+        let half = MAX_UNSAVED as usize / 2;
+        let mut disk = disk_with(&vec![7; 2 * MAX_UNSAVED as usize]);
+        disk.write_at(0, &vec![1; half]).unwrap();
+        assert_eq!(disk.unsaved, MAX_UNSAVED / 2);
+        // Un byte a cada lado de una frontera: son dos bloques.
+        disk.write_at(BLOCK_SIZE - 1, &[2; 2]).unwrap();
+        assert_eq!(disk.unsaved, MAX_UNSAVED / 2 + 2 * BLOCK_SIZE);
+        disk.write_at(0, &vec![3; half - 3 * BLOCK]).unwrap();
+        assert_eq!(disk.unsaved, MAX_UNSAVED - BLOCK_SIZE);
+        disk.write_at(0, &[4; BLOCK]).unwrap();
+        assert_eq!(disk.unsaved, 0);
     }
 
     #[test]
