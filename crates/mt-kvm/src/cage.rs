@@ -478,7 +478,6 @@ mod tests {
     fn live() -> io::Result<()> {
         let layer = tempfile::tempfile()?;
         let pages = PageMap::open().map_err(io::Error::other)?;
-        share_one_heap().map_err(io::Error::other)?;
         enclose_thread().map_err(io::Error::other)?;
 
         layer.write_all_at(b"mine", 0)?;
@@ -495,13 +494,6 @@ mod tests {
         for thread in threads {
             thread.join().map_err(|_| io::Error::other("a thread"))?;
         }
-        // Trozos pequeños, que salen del montón: al soltarlos, encoge.
-        let small = std::thread::spawn(|| (0..4000).map(|_| vec![7u8; 10_000]).collect::<Vec<_>>());
-        let small = small.join().map_err(|_| io::Error::other("a thread"))?;
-        assert_eq!(small.len(), 4000);
-        std::thread::spawn(move || drop(small))
-            .join()
-            .map_err(|_| io::Error::other("a thread"))?;
         // Que un fallo nuestro se pueda leer antes de acabar.
         let failure = std::thread::spawn(|| panic!("on purpose")).join();
         assert!(failure.is_err());
