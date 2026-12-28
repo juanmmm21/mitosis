@@ -1026,6 +1026,113 @@ mod tests {
         assert_eq!((accepted, bench.tcp.cuts.len()), (64, 64));
     }
 
+    #[test]
+    fn open_connections_count_too() {
+        let mut bench = Bench::new();
+        let _open = bench.open();
+        let accepted = (1..=500).filter(|port| {
+            let flow = Flow {
+                guest: SocketAddrV4::new(*FLOW.guest.ip(), *port),
+                ..FLOW
+            };
+            let accepted = bench.receive(&segment(flow, 0, 0, SYN, b""));
+            if accepted {
+                bench.switchboard.next_call().unwrap().unwrap();
+            }
+            accepted
+        });
+        assert_eq!(accepted.count(), MAX_CONNECTIONS - 1);
+        bench.tcp.reset();
+        assert!(bench.is_empty() && bench.round().is_empty());
+    }
+
+    #[test]
+    fn a_lost_greeting_is_repeated_until_it_is_confirmed() {
+        let mut bench = Bench::new();
+        bench.send(GUEST_START, 0, SYN, b"");
+        let call = bench.switchboard.next_call().unwrap().unwrap();
+        let (_ours, theirs) = sockets();
+        let theirs = Some(theirs.as_fd());
+        bench.switchboard.connected(&call, theirs).unwrap();
+        let greeting = bench.single();
+        // Ni que llame otra vez ni un número que no es el suyo cambian nada.
+        bench.send(GUEST_START, 0, SYN, b"");
+        bench.send(OPENED, greeting.sequence.wrapping_add(2), ACK, b"");
+        assert!(bench.round().is_empty() && is_idle(&bench));
+        bench.now += RETRY;
+        assert_eq!(bench.single(), greeting);
+        bench.send(OPENED, greeting.sequence.wrapping_add(1), ACK, b"");
+        bench.now += PROBE * 2;
+        assert!(bench.round().is_empty(), "and then there is nothing to say");
+    }
+
+    #[test]
+    fn it_insists_less_and_less_while_nothing_moves() {
+        let mut bench = Bench::new();
+        let (mut outside, next) = bench.open();
+        outside.write_all(&[7; 3000]).unwrap();
+        let first = bench.round();
+        let flags: Vec<_> = first.iter().map(|heard| heard.flags).collect();
+        assert_eq!(flags, [ACK, ACK, ACK | PSH]);
+        let almost = RETRY - Duration::from_millis(1);
+        // Repetir lo que ya había confirmado no le da más tiempo; confirmar algo nuevo, sí.
+        bench.now += almost;
+        bench.send(OPENED, next, ACK, b"");
+        assert!(bench.round().is_empty());
+        bench.now += Duration::from_millis(1);
+        assert!(bench.round() == first);
+        bench.now += almost;
+        bench.send(OPENED, next + 1460, ACK, b"");
+        assert!(bench.round().is_empty());
+        bench.now += almost;
+        assert!(bench.round().is_empty());
+        bench.now += Duration::from_millis(1);
+        assert!(bench.round() == first[1..]);
+        // La segunda espera sin noticias dura el doble.
+        bench.now += RETRY;
+        assert!(bench.round().is_empty());
+        bench.now += RETRY;
+        assert!(bench.round() == first[1..]);
+    }
+
+    #[test]
+    fn data_does_not_wait_for_an_older_and_longer_timer() {
+        let mut bench = Bench::new();
+        let (mut outside, next) = bench.open();
+        bench.send(OPENED, next, ACK | FIN, b"");
+        bench.single();
+        // Que dé señales de vida aplaza la pregunta.
+        bench.now += PROBE - Duration::from_secs(1);
+        bench.send(OPENED + 1, next, ACK, b"");
+        bench.now += Duration::from_secs(1);
+        assert!(bench.round().is_empty());
+        outside.write_all(b"news").unwrap();
+        assert_eq!(bench.single().data, b"news");
+        bench.now += RETRY;
+        assert_eq!(bench.single().data, b"news");
+    }
+
+    #[test]
+    fn a_finished_outside_does_not_keep_the_worker_spinning() {
+        let mut bench = Bench::new();
+        let (outside, next) = bench.open();
+        let is_due = |bench: &Bench| {
+            let mut interest = Interest::default();
+            bench.tcp.watch(&mut interest);
+            interest.is_due().unwrap()
+        };
+        assert!(!is_due(&bench));
+        outside.shutdown(Shutdown::Write).unwrap();
+        assert!(is_due(&bench));
+        assert_eq!(bench.single().flags, ACK | FIN);
+        assert!(!is_due(&bench));
+        // Confirmado el cierre ya no hay nada que preguntarle, aunque no le quepa nada.
+        bench.send_with_window(OPENED, next + 1, 0);
+        bench.now += PROBE * 2;
+        assert!(bench.round().is_empty());
+        assert!(!is_due(&bench));
+    }
+
     /// El TCP de un invitado sencillo, para hablar por un cable que pierde segmentos.
     struct Peer {
         outgoing: Vec<u8>,

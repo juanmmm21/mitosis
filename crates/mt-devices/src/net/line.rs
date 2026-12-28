@@ -389,6 +389,49 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_that_does_not_fit_is_nonsense() {
+        let (line, switchboard) = Line::new().unwrap();
+        let most = [&[0, 0, 0, 0, NAME][..], &[1; MAX_ADDRESSES * 4]].concat();
+        send(&switchboard.0, &most, SendFlags::empty()).unwrap();
+        assert!(line.answer().unwrap().is_some());
+        // Un solo byte de más ya no se puede tomar por un mensaje recortado que vale.
+        for extra in [1, 4, 400] {
+            let (line, switchboard) = Line::new().unwrap();
+            let message = [&most[..], &vec![1; extra]].concat();
+            send(&switchboard.0, &message, SendFlags::empty()).unwrap();
+            assert!(line.answer().is_err(), "{extra}");
+        }
+        let (line, switchboard) = Line::new().unwrap();
+        let name = [&[0, 0, 0, 0, NAME][..], "a.".repeat(127).as_bytes()].concat();
+        assert_eq!(name.len(), MAX_CALL + 1);
+        send(&line, &name, SendFlags::empty()).unwrap();
+        assert!(switchboard.next_call().unwrap().is_none());
+    }
+
+    #[test]
+    fn only_an_operator_with_calls_listens() {
+        let (line, switchboard) = Line::new().unwrap();
+        let mut operator = Operator::new(Some(line));
+        let is_idle = |operator: &Operator| {
+            let mut interest = Interest::default();
+            operator.watch(&mut interest);
+            interest.is_idle()
+        };
+        assert!(is_idle(&operator));
+        assert_eq!(operator.call(&REQUEST), Some(0));
+        assert!(!is_idle(&operator));
+        let call = switchboard.next_call().unwrap().unwrap();
+        switchboard.connected(&call, None).unwrap();
+        assert_eq!(operator.answer().unwrap().unwrap().id, 0);
+        assert!(is_idle(&operator));
+        // Que se vaya quien decide no le importa a quien no espera nada.
+        drop(switchboard);
+        assert!(operator.answer().unwrap().is_none());
+        assert!(!operator.is_closed());
+        assert_eq!(operator.call(&REQUEST), None);
+    }
+
+    #[test]
     fn neither_side_piles_up_what_the_other_ignores() {
         let (line, switchboard) = Line::new().unwrap();
         let mut calls = 0;

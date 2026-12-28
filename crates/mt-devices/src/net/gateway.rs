@@ -324,6 +324,54 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_question_for_another_card_is_not_answered() {
+        let mut request = arp_request(ADDRESS);
+        request[..6].copy_from_slice(&GATEWAY_MAC);
+        assert!(answer(&request).is_some());
+        request[..6].copy_from_slice(&GUEST_MAC);
+        assert_eq!(answer(&request), None);
+        // Otra clase de direcciones, y algo que no es ni pregunta ni respuesta.
+        for (at, value) in [(1, 6), (7, 9)] {
+            let mut request = arp_request(ADDRESS);
+            request[ETHERNET_HEADER + at] = value;
+            assert_eq!(answer(&request), None, "{at}");
+        }
+    }
+
+    /// Una puerta con una pregunta sin contestar, y quien tendría que hacerlo.
+    fn asked() -> (Gateway, super::super::Switchboard) {
+        let (line, switchboard) = Line::new().unwrap();
+        let mut gateway = Gateway::new(ADDRESS, Some(line));
+        let question = dns::tests::question(1, "crates.io", 1);
+        let question = datagram::seal(dns::tests::CLIENT, gateway.name_server(), &question);
+        assert_eq!(gateway.answer(&frame(&question)), None);
+        (gateway, switchboard)
+    }
+
+    #[test]
+    fn it_waits_for_the_answer_until_it_starts_again() {
+        let (mut gateway, switchboard) = asked();
+        let mut interest = Interest::default();
+        gateway.watch(&mut interest);
+        assert!(!interest.is_idle());
+        drop(switchboard);
+        gateway.advance(Instant::now());
+        gateway.reset();
+        assert_eq!(gateway.next_frame(Instant::now()), None);
+    }
+
+    #[test]
+    fn only_a_state_that_fits_is_resumed() {
+        let state = asked().0.save();
+        assert_eq!(state.queries.len(), 1);
+        let resume = |state| Gateway::new(ADDRESS, None).resume(state);
+        assert!(resume(state.clone()));
+        let mut endless = state;
+        endless.queries = vec![endless.queries[0].clone(); 1000];
+        assert!(!resume(endless));
+    }
+
+    #[test]
     fn what_makes_no_sense_gets_no_answer() {
         let good = ipv4(GUEST, OUTSIDE, 17, b"12345678");
         assert!(answer(&frame(&good)).is_some());

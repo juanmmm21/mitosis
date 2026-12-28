@@ -125,3 +125,65 @@ pub trait Outward: VirtioDevice {
         ram: &dyn GuestRam,
     ) -> Result<(bool, Interest), QueueError>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    /// Mucho más de lo que puede tardar algo que no espera.
+    const LONG: Duration = Duration::from_secs(30);
+
+    fn waits(interest: &Interest, waker: &Waker) -> bool {
+        let start = Instant::now();
+        interest.wait(waker).unwrap();
+        start.elapsed() >= Duration::from_millis(50)
+    }
+
+    fn at_most(limit: Duration) -> Interest {
+        let mut interest = Interest::default();
+        interest.wake_at(Instant::now() + limit);
+        interest
+    }
+
+    #[test]
+    fn a_notice_is_heard_once() {
+        let waker = Waker::new().unwrap();
+        waker.clone().wake();
+        waker.wake();
+        assert!(!waits(&at_most(LONG), &waker));
+        assert!(waits(&at_most(Duration::from_millis(60)), &waker));
+    }
+
+    #[test]
+    fn unfinished_work_does_not_wait() {
+        let waker = Waker::new().unwrap();
+        let interest = Interest::now(true);
+        assert!(interest.is_due().unwrap());
+        assert!(!waits(&interest, &waker));
+        assert!(Interest::now(false).is_idle());
+    }
+
+    #[test]
+    fn the_nearest_deadline_counts() {
+        let mut interest = at_most(LONG);
+        assert!(!interest.is_due().unwrap());
+        interest.wake_at(Instant::now());
+        interest.wake_at(Instant::now() + LONG);
+        assert!(interest.is_due().unwrap());
+        assert!(!waits(&interest, &Waker::new().unwrap()));
+    }
+
+    #[test]
+    fn a_source_wakes_when_it_has_something() {
+        let waker = Waker::new().unwrap();
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let mut interest = at_most(LONG);
+        interest.watch(Arc::new(theirs), PollFlags::IN);
+        assert!(!interest.is_due().unwrap());
+        ours.write_all(b"x").unwrap();
+        assert!(interest.is_due().unwrap());
+        assert!(!waits(&interest, &waker));
+    }
+}

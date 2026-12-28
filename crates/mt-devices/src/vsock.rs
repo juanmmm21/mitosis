@@ -916,6 +916,145 @@ mod tests {
     }
 
     #[test]
+    fn a_packet_for_someone_else_never_reaches_a_connection() {
+        let mut guest = Guest::new();
+        guest.announce();
+        let (mut host, port) = guest.connected();
+        let good = from_agent(OP_DATA, port, 4);
+        for header in [
+            Header {
+                source_cid: 9,
+                ..good
+            },
+            Header {
+                target_cid: 9,
+                ..good
+            },
+            Header { kind: 9, ..good },
+            Header {
+                source_port: 9,
+                ..good
+            },
+            Header {
+                target_port: 9,
+                ..good
+            },
+        ] {
+            guest.send_raw(header, b"fake");
+            assert_eq!(guest.receive_ops(), [OP_RESET], "{header:?}");
+        }
+        let nothing = host.read(&mut [0; 8]).unwrap_err();
+        assert_eq!(nothing.kind(), io::ErrorKind::WouldBlock);
+        guest.send_raw(good, b"real");
+        assert_eq!(host.read(&mut [0; 8]).unwrap(), 4);
+    }
+
+    #[test]
+    fn only_a_call_to_its_port_says_the_agent_is_ready() {
+        let mut guest = Guest::new();
+        let _host = guest.connector.connect().unwrap();
+        let good = from_agent(OP_REQUEST, PORTS.ready, 0);
+        for header in [
+            Header {
+                source_cid: 9,
+                ..good
+            },
+            Header {
+                op: OP_DATA,
+                ..good
+            },
+            Header {
+                target_port: 9,
+                ..good
+            },
+        ] {
+            guest.send_raw(header, b"");
+            assert_eq!(guest.receive_ops(), [OP_RESET], "{header:?}");
+        }
+        guest.send_raw(good, b"");
+        assert_eq!(guest.receive_ops(), [OP_RESET, OP_REQUEST]);
+    }
+
+    #[test]
+    fn a_cut_names_the_connection() {
+        let mut guest = Guest::new();
+        guest.announce();
+        let (_host, port) = guest.connected();
+        // Contestar dos veces no tiene sentido.
+        guest.send(OP_RESPONSE, port, 0, 0, b"");
+        let expected = Header {
+            source_cid: HOST_CID,
+            target_cid: GUEST_CID,
+            source_port: port,
+            target_port: PORTS.agent,
+            kind: TYPE_STREAM,
+            op: OP_RESET,
+            ..Header::default()
+        };
+        assert_eq!(guest.receive(), [(expected, Vec::new())]);
+    }
+
+    #[test]
+    fn the_largest_packet_goes_through() {
+        let mut guest = Guest::new();
+        guest.announce();
+        let (mut host, port) = guest.connected();
+        guest.send(OP_DATA, port, 0, 0, &[5; 0x4000]);
+        let mut out = vec![0; 0x4000];
+        host.read_exact(&mut out).unwrap();
+        assert!(out == [5; 0x4000]);
+        // Solo la cabecera, que miente sobre lo que trae.
+        guest.post(from_agent(OP_DATA, port, MAX_PAYLOAD as u32 + 1), b"");
+        let result = guest.device.service(&mut guest.queues, &guest.ram);
+        assert!(matches!(
+            result,
+            Err(QueueError::Request("vsock packet too large"))
+        ));
+    }
+
+    #[test]
+    fn a_notice_wakes_its_thread_and_nothing_else() {
+        let mut guest = Guest::new();
+        assert!(!guest.device.waker().was_called());
+        let interrupt = guest.device.notify(1, &mut guest.queues, &guest.ram);
+        assert_eq!(interrupt, Ok(false));
+        assert!(guest.device.waker().was_called());
+    }
+
+    #[test]
+    fn it_listens_only_to_what_it_can_move() {
+        let mut guest = Guest::new();
+        guest.announce();
+        let (mut host, port) = guest.connected();
+        guest.service();
+        assert!(!guest.interest.is_due().unwrap(), "nothing to do");
+        host.write_all(b"ping").unwrap();
+        assert!(guest.interest.is_due().unwrap());
+        assert_eq!(guest.receive()[0].1, b"ping");
+        assert!(!guest.interest.is_due().unwrap());
+        // Con algo guardado, lo que cuenta es que fuera haya sitio.
+        while guest.device.connections[&port].to_host.is_empty() {
+            guest.send(OP_DATA, port, 0, 4, &[9; 0x4000]);
+        }
+        assert!(!guest.interest.is_due().unwrap(), "nobody has read");
+        while host.read(&mut [0; 0x4000]).is_ok() {}
+        assert!(guest.interest.is_due().unwrap());
+    }
+
+    #[test]
+    fn a_driver_that_starts_again_finds_nothing_of_before() {
+        let mut guest = Guest::new();
+        guest.announce();
+        let (mut host, _) = guest.connected();
+        guest.device.reset();
+        let _new = guest.connector.connect().unwrap();
+        assert!(guest.receive().is_empty(), "the agent is not ready yet");
+        assert_eq!(host.read(&mut [0; 8]).unwrap(), 0);
+        guest.send(OP_REQUEST, PORTS.ready, 0, 0, b"");
+        assert_eq!(guest.receive_ops(), [OP_RESET, OP_REQUEST]);
+    }
+
+    #[test]
     fn a_guest_that_stops_sending_still_receives() {
         let mut guest = Guest::new();
         guest.announce();

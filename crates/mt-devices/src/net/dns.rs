@@ -478,6 +478,41 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn each_name_gets_its_own_answer() {
+        let mut bench = Bench::new();
+        let [one, two] =
+            [(1, "crates.io"), (2, "github.com")].map(|(id, name)| question(id, name, 1));
+        assert_eq!(bench.ask(&one), None);
+        assert_eq!(bench.ask(&two), None);
+        let address = Ipv4Addr::new(9, 8, 7, 6);
+        bench.tell("crates.io", &Lookup::Addresses(vec![address]));
+        let (_, response) = bench.dns.next_response().unwrap();
+        assert_eq!(read(&one, &response), (0, vec![address]));
+        assert_eq!(bench.dns.next_response(), None, "nobody has said yet");
+        bench.tell("github.com", &Lookup::Unknown);
+        let (_, response) = bench.dns.next_response().unwrap();
+        assert_eq!(read(&two, &response), (3, vec![]));
+    }
+
+    #[test]
+    fn the_longest_label_is_a_name() {
+        let mut bench = Bench::new();
+        let name = "a".repeat(63);
+        assert_eq!(bench.ask(&question(1, &name, 1)), None);
+        bench.tell(&name, &Lookup::Unknown);
+    }
+
+    #[test]
+    fn starting_again_forgets_the_questions() {
+        let mut bench = Bench::new();
+        assert_eq!(bench.ask(&question(1, "crates.io", 1)), None);
+        bench.dns.reset();
+        bench.dns.abandon();
+        assert_eq!(bench.dns.next_response(), None);
+        assert!(bench.dns.save().is_empty());
+    }
+
+    #[test]
     fn whoever_wakes_up_asks_again() {
         let mut bench = Bench::new();
         let messages = [1, 2].map(|id| question(id, "crates.io", 1));
@@ -504,6 +539,8 @@ pub(super) mod tests {
         for (message, response) in messages.iter().zip(&heard) {
             assert_eq!(read(message, response), (3, vec![]));
         }
+        let most = vec![saved[0].clone(); MAX_QUERIES];
+        assert!(Dns::new().resume(most, &mut nobody));
         let many = vec![saved[0].clone(); MAX_QUERIES + 1];
         assert!(!Dns::new().resume(many, &mut nobody));
     }
