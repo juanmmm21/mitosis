@@ -303,6 +303,72 @@ mod tests {
     }
 
     #[test]
+    fn a_long_request_is_copied_in_order() {
+        // Tres trozos de copia, el último a medias, y en un sitio que no es el principio.
+        let len = 2 * COPY_CHUNK + 4096;
+        let ram = Ram::new(0x10_0000);
+        let mut block = device(100);
+        let data: Vec<u8> = (0..len).map(|index| (index / 512 % 251) as u8).collect();
+        ram.write(DATA, &data).unwrap();
+        let result = request(&mut block, &ram, REQUEST_WRITE, 8, len as u32);
+        assert_eq!(result, (STATUS_OK, 1));
+        ram.write(DATA, &vec![0; len]).unwrap();
+        let result = request(&mut block, &ram, REQUEST_READ, 8, len as u32);
+        assert_eq!(result, (STATUS_OK, len as u32 + 1));
+        assert!(ram.bytes(DATA, len) == data);
+        // Ni un sector antes ni uno después.
+        for sector in [0, 8 + len as u64 / SECTOR_SIZE] {
+            request(&mut block, &ram, REQUEST_READ, sector, 4096);
+            assert_eq!(ram.bytes(DATA, 4096), [b'b'; 4096], "{sector}");
+        }
+    }
+
+    #[test]
+    fn a_request_larger_than_the_limit_is_refused() {
+        let blocks = MAX_REQUEST as usize / 4096 + 1;
+        let ram = Ram::new(2 * MAX_REQUEST as usize);
+        let mut block = device(blocks);
+        let limit = MAX_REQUEST as u32;
+        let result = request(&mut block, &ram, REQUEST_READ, 0, limit);
+        assert_eq!(result, (STATUS_OK, limit + 1));
+        let result = request(&mut block, &ram, REQUEST_READ, 0, limit + 512);
+        assert_eq!(result, (STATUS_IO_ERROR, 1));
+    }
+
+    #[test]
+    fn it_introduces_itself_as_the_disk_it_is() {
+        let block = device(3);
+        assert_eq!(block.id(), 2);
+        // Tope de trozos por petición (bit 2) y tamaño de bloque (bit 6). FLUSH, no.
+        assert_eq!(block.features(), 0b100_0100);
+        assert_eq!(block.queue_sizes(), [256]);
+        let config = block.config();
+        assert_eq!(config.len(), 24);
+        assert_eq!(config[..8], 24u64.to_le_bytes(), "sectors");
+        assert_eq!(config[12..16], 254u32.to_le_bytes(), "parts");
+        assert_eq!(config[20..], 4096u32.to_le_bytes(), "block size");
+    }
+
+    #[test]
+    fn before_freezing_it_serves_what_was_left() {
+        let ram = Ram::new(0x10000);
+        let mut driver = Driver::new(&ram, 0x1000, 8);
+        let mut queue = driver.device_queue(&ram);
+        let mut block = device(1);
+        assert_eq!(
+            block.drain(std::slice::from_mut(&mut queue), &ram),
+            Ok(false)
+        );
+        ram.write(HEADER, &REQUEST_GET_ID.to_le_bytes()).unwrap();
+        driver.add(&ram, &[(HEADER, 16)], &[(DATA, 20), (STATUS, 1)]);
+        assert_eq!(
+            block.drain(std::slice::from_mut(&mut queue), &ram),
+            Ok(true)
+        );
+        assert_eq!(driver.take_used(&ram), Some(21));
+    }
+
+    #[test]
     fn impossible_requests_fail_without_stopping_the_machine() {
         let ram = Ram::new(0x10000);
         let mut block = device(1);
