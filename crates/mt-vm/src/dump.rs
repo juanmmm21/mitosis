@@ -57,3 +57,25 @@ impl fmt::Display for RegisterDump {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cold_start_is_told_from_a_crash() {
+        let dump = |rip, base| {
+            let mut dump = RegisterDump {
+                regs: Regs::default(),
+                special: SpecialRegs::default(),
+            };
+            (dump.regs.rip, dump.special.cs.base) = (rip, base);
+            dump
+        };
+        assert!(dump(0xfff0, 0xffff_0000).is_power_on_state());
+        assert!(!dump(0xfff0, 0).is_power_on_state());
+        assert!(!dump(0x1000, 0xffff_0000).is_power_on_state());
+        let text = dump(0xabcd, 0).to_string();
+        assert!(text.starts_with("rip 000000000000abcd"), "{text}");
+    }
+}

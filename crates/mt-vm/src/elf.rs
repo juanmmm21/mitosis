@@ -141,6 +141,17 @@ mod tests {
     }
 
     #[test]
+    fn rejects_what_is_for_another_machine() {
+        let memory = GuestMemory::new(0x10000).unwrap();
+        // De 32 bits, al revés, sin ser un programa, de otro procesador y con otras cabeceras.
+        for (position, value) in [(4, 1), (5, 2), (16, 1), (18, 3), (54, 32)] {
+            let mut bad = image(0x2000, 0x2000, 4, 0x100);
+            bad[position] = value;
+            assert!(load(&bad, &memory, 0x1000).is_err(), "{position}");
+        }
+    }
+
+    #[test]
     fn rejects_segments_that_do_not_fit() {
         let memory = GuestMemory::new(0x10000).unwrap();
         for bad in [
