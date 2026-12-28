@@ -100,6 +100,18 @@ fn runs_64_bit_code_and_stops_cleanly() {
 
 #[test]
 #[ignore = "needs /dev/kvm"]
+fn eight_bytes_at_once_where_there_is_no_device_are_harmless() {
+    let (outcome, _) = run_bare(&[
+        0xbb, 0, 0, 0, 0xd0, // mov ebx, 0xd0000000
+        0x48, 0x89, 0x03, // mov [rbx], rax
+        0x48, 0x8b, 0x03, // mov rax, [rbx]
+        0xb0, 0xfe, 0xe6, 0x64, // mov al, 0xfe; out 0x64, al
+    ]);
+    assert_eq!(outcome.unwrap(), Outcome::Finished);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
 fn a_crash_comes_with_its_registers() {
     // mov eax, 0xd0000000; jmp rax: ahí no hay memoria de la que leer instrucciones.
     let (outcome, _) = run_bare(&[0xb8, 0, 0, 0, 0xd0, 0xff, 0xe0]);
@@ -343,10 +355,18 @@ fn a_program_goes_on_where_it_was_after_freezing() {
     let mut machine = Machine::bare(&host(), bare_config(), &code, console.clone()).unwrap();
     let mut written = 0;
     for _ in 0..20 {
-        let outcome = run_for(&mut machine, Duration::from_millis(20));
-        assert_eq!(outcome.unwrap(), Outcome::Interrupted);
-        let total = console.0.lock().unwrap().len();
-        assert!(total > written, "the guest made no progress");
+        let start = Instant::now();
+        // Con el PC cargado, en un rato puede no haber llegado a ejecutar nada.
+        let total = loop {
+            let outcome = run_for(&mut machine, Duration::from_millis(20));
+            assert_eq!(outcome.unwrap(), Outcome::Interrupted);
+            let total = console.0.lock().unwrap().len();
+            if total > written {
+                break total;
+            }
+            let waited = start.elapsed();
+            assert!(waited < Duration::from_secs(10), "no progress");
+        };
         written = total;
         let template = machine.freeze().unwrap();
         machine =
