@@ -95,7 +95,8 @@ impl Drop for Process {
 impl Agent<'_> {
     /// Le da el encargo y espera a que acabe.
     pub fn work(&self, task: &str, limit: Option<Duration>) -> Result<Report, AgentError> {
-        let end = limit.map(|limit| (limit, Instant::now() + limit));
+        // Un plazo que no cabe en el reloj es como no tenerlo.
+        let end = limit.and_then(|limit| Some((limit, Instant::now().checked_add(limit)?)));
         // Vacía: un `@fichero` en el encargo se lee sin pasar por ninguna herramienta, y solo alcanza la
         // carpeta de trabajo.
         let folder = tempfile::tempdir().map_err(AgentError::Folder)?;
@@ -363,5 +364,70 @@ mod tests {
         assert!(matches!(result, Err(AgentError::Vanished)), "{result:?}");
         let result = pretend("exec sleep 60", Duration::from_millis(200));
         assert!(matches!(result, Err(AgentError::TimedOut(_))), "{result:?}");
+    }
+
+    #[test]
+    fn a_limit_beyond_the_clock_is_no_limit() {
+        let script = format!("{}; {DONE}", init("", ""));
+        assert!(pretend(&script, Duration::from_secs(u64::MAX)).is_ok());
+    }
+
+    #[test]
+    fn nothing_is_left_running_when_the_time_is_up() {
+        let folder = tempfile::tempdir().unwrap();
+        let note = folder.path().join("id");
+        let script = format!("echo $$ > '{}'; exec sleep 60", note.display());
+        let result = pretend(&script, Duration::from_secs(2));
+        assert!(matches!(result, Err(AgentError::TimedOut(_))), "{result:?}");
+        let id = fs::read_to_string(note).unwrap();
+        let process = Path::new("/proc").join(id.trim());
+        assert!(!process.exists(), "{} is still there", process.display());
+    }
+
+    /// La jaula de verdad la prueba `scripts/kvm-test.sh`; esto, que nadie quite un cerrojo sin darse cuenta.
+    #[test]
+    fn it_is_started_with_every_lock() {
+        let agent = Agent {
+            program: Path::new("claude"),
+            mitosis: Path::new("/usr/bin/mitosis"),
+            machine: "box",
+            directory: "/work",
+            model: Some("haiku"),
+            budget: Some(0.5),
+        };
+        let arguments = agent.arguments();
+        let arguments: Vec<&str> = arguments
+            .iter()
+            .map(|text| text.to_str().unwrap())
+            .collect();
+        let after = |name: &str| {
+            let at = arguments.iter().position(|argument| *argument == name);
+            arguments[at.unwrap_or_else(|| panic!("{name} is missing")) + 1]
+        };
+        for (name, value) in [
+            ("--tools", ""),
+            ("--setting-sources", ""),
+            ("--permission-mode", "dontAsk"),
+            ("--allowedTools", "mcp__mitosis"),
+            ("--model", "haiku"),
+            ("--max-budget-usd", "0.5"),
+        ] {
+            assert_eq!(after(name), value, "{name}");
+        }
+        for name in [
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--restricted",
+            "--no-session-persistence",
+        ] {
+            after(name);
+        }
+        let servers: Value = serde_json::from_str(after("--mcp-config")).unwrap();
+        let server = json!({
+            "command": "/usr/bin/mitosis",
+            "args": ["mcp", "box", "--directory", "/work"],
+        });
+        assert_eq!(servers, json!({"mcpServers": {"mitosis": server}}));
+        assert_eq!(arguments.last(), Some(&"--print"));
     }
 }

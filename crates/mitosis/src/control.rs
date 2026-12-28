@@ -126,7 +126,8 @@ impl Control {
         &self,
         limit: Option<Duration>,
     ) -> Result<Option<(M, Vec<OwnedFd>)>> {
-        let deadline = limit.map(|limit| Instant::now() + limit);
+        // Un plazo que no cabe en el reloj es como no tenerlo.
+        let deadline = limit.and_then(|limit| Instant::now().checked_add(limit));
         let mut files = Vec::new();
         let mut length = [0; LENGTH_SIZE];
         let mut done = 0;
@@ -298,6 +299,33 @@ mod tests {
         });
         let slow = control.receive::<Reply>(limit);
         assert!(matches!(slow, Err(ControlError::TimedOut)));
+    }
+
+    #[test]
+    fn a_limit_beyond_the_clock_is_no_limit() {
+        let (control, theirs) = pair();
+        let other = Control::new(theirs).unwrap();
+        control.send(&"here", &[]).unwrap();
+        let (message, _) = other
+            .receive::<String>(Some(Duration::MAX))
+            .unwrap()
+            .unwrap();
+        assert_eq!(message, "here");
+    }
+
+    #[test]
+    fn the_largest_message_goes_through_and_no_more() {
+        let (control, theirs) = pair();
+        let other = Control::new(theirs).unwrap();
+        // El texto lleva delante su longitud, en cuatro bytes.
+        let largest = "x".repeat(MAX_CONTENTS - 4);
+        std::thread::scope(|scope| {
+            scope.spawn(|| control.send(&largest, &[]).unwrap());
+            let (message, _) = other.receive::<String>(LIMIT).unwrap().unwrap();
+            assert!(message == largest);
+        });
+        let refused = control.send(&(largest + "x"), &[]);
+        assert!(matches!(refused, Err(ControlError::TooLarge(_))));
     }
 
     proptest! {
