@@ -1003,6 +1003,12 @@ mod tests {
         let mut out = vec![0; 0x4000];
         host.read_exact(&mut out).unwrap();
         assert!(out == [5; 0x4000]);
+        let full = from_agent(OP_DATA, port, MAX_PAYLOAD as u32);
+        guest.ram.write(TX_BUFFER, &full.encode()).unwrap();
+        let parts = [(TX_BUFFER, HEADER_SIZE as u32), (0x2_0000, full.len)];
+        guest.tx.add(&guest.ram, &parts, &[]);
+        guest.service();
+        host.read_exact(&mut out).unwrap();
         // Solo la cabecera, que miente sobre lo que trae.
         guest.post(from_agent(OP_DATA, port, MAX_PAYLOAD as u32 + 1), b"");
         let result = guest.device.service(&mut guest.queues, &guest.ram);
@@ -1010,6 +1016,61 @@ mod tests {
             result,
             Err(QueueError::Request("vsock packet too large"))
         ));
+    }
+
+    #[test]
+    fn whatever_moves_is_told_to_the_guest() {
+        let mut guest = Guest::new();
+        let moved = |guest: &mut Guest| {
+            let (interrupt, _) = guest.device.service(&mut guest.queues, &guest.ram).unwrap();
+            interrupt
+        };
+        assert!(!moved(&mut guest));
+        guest.announce();
+        // Solo lo que ha mandado él: no hay nada que contestar.
+        let (mut host, port) = guest.connected();
+        guest.post(from_agent(OP_DATA, port, 4), b"ping");
+        assert!(moved(&mut guest));
+        assert!(!moved(&mut guest));
+        // Y solo lo que llega de fuera.
+        host.write_all(b"pong").unwrap();
+        assert!(moved(&mut guest));
+        assert!(!moved(&mut guest));
+    }
+
+    #[test]
+    fn only_so_many_are_attended_at_once() {
+        let mut guest = Guest::new();
+        guest.announce();
+        let hosts: Vec<_> = (0..MAX_CONNECTIONS + 1)
+            .map(|_| guest.connector.connect().unwrap())
+            .collect();
+        guest.receive();
+        assert_eq!(guest.device.connections.len(), MAX_CONNECTIONS);
+        // El que espera fuera entra cuando otro se va.
+        let port = *guest.device.connections.keys().next().unwrap();
+        guest.send(OP_RESET, port, 0, 0, b"");
+        guest.receive();
+        assert_eq!(guest.device.connections.len(), MAX_CONNECTIONS);
+        assert!(!guest.device.connections.contains_key(&port));
+        drop(hosts);
+    }
+
+    #[test]
+    fn what_did_not_fit_in_a_round_is_not_forgotten() {
+        let mut guest = Guest::new();
+        guest.announce();
+        while guest.device.resets.len() < MAX_RESETS {
+            guest.send(OP_DATA, 9, 0, 0, b"");
+        }
+        guest.post(from_agent(OP_DATA, 9, 0), b"");
+        guest.service();
+        assert!(
+            !guest.interest.is_due().unwrap(),
+            "trying again makes no room"
+        );
+        assert!(guest.receive().len() > MAX_RESETS);
+        assert!(guest.device.resets.is_empty());
     }
 
     #[test]
