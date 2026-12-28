@@ -107,6 +107,28 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn an_identifier_changes_without_changing_its_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("id");
+        let path = path.to_str().unwrap();
+        overwrite(path, "one").unwrap();
+        // Lo montado sigue siendo este fichero, no el que haya ahora con su nombre.
+        let mut mounted = File::open(path).unwrap();
+        overwrite(path, "two").unwrap();
+        assert_eq!(io::read_to_string(&mut mounted).unwrap(), "two");
+        assert_eq!(read(path).unwrap(), "two");
+    }
+
+    #[test]
+    fn every_machine_gets_another_identifier() {
+        let [one, other] = [(); 2].map(|()| new_machine_id().unwrap());
+        assert_ne!(one, other);
+        let digits = one.trim_end();
+        assert_eq!(digits.len(), 32);
+        assert!(digits.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
     fn there_is_always_a_file_to_mount_on() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("etc/machine-id");
