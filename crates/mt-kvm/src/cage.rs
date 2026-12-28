@@ -597,6 +597,24 @@ mod tests {
         }
     }
 
+    /// Pedirle a un kernel lo que no conoce lo rechaza entero, y pedirle de menos deja algo abierto.
+    #[test]
+    fn each_landlock_is_asked_for_all_it_knows() {
+        for (version, files, network, scoped) in [
+            (1, 0x1fff, 0, 0),
+            (2, 0x3fff, 0, 0),
+            (3, 0x7fff, 0, 0),
+            (4, 0x7fff, 3, 0),
+            (5, 0xffff, 3, 0),
+            (6, 0xffff, 3, 3),
+            (7, 0xffff, 3, 3),
+        ] {
+            let rules = everything(version);
+            let asked = (rules.files, rules.network, rules.scoped);
+            assert_eq!(asked, (files, network, scoped), "version {version}");
+        }
+    }
+
     #[test]
     fn with_other_threads_around_it_is_too_late() {
         // Esta prueba ya tiene al menos el hilo principal al lado.

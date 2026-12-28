@@ -418,6 +418,24 @@ mod tests {
     }
 
     #[test]
+    fn sealed_memory_of_an_impossible_size_is_refused() {
+        for size in [0, 1, PAGE_SIZE + 1] {
+            // SAFETY: el nombre es una cadena C constante.
+            let raw = unsafe { libc::memfd_create(c"odd".as_ptr(), libc::MFD_ALLOW_SEALING) };
+            assert!(raw >= 0);
+            // SAFETY: el descriptor es nuevo y nadie más lo posee.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let file = File::from(fd);
+            file.set_len(size).unwrap();
+            // SAFETY: descriptor válido y argumento entero.
+            let sealed = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, SEALS) };
+            assert_eq!(sealed, 0);
+            let result = SealedMemory::from_fd(file.into());
+            assert!(matches!(result, Err(Error::MemorySize(found)) if found == size));
+        }
+    }
+
+    #[test]
     fn sealing_a_clone_keeps_its_changes_and_leaves_its_template_alone() {
         let memory = GuestMemory::new(64 * MIB).unwrap();
         memory.write(0, b"zero").unwrap();
