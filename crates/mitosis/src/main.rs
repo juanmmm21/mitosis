@@ -375,3 +375,51 @@ fn read(path: &Path) -> Result<Vec<u8>, Error> {
         source,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_budget_is_an_amount_above_zero() {
+        assert_eq!(money("2.50"), Ok(2.5));
+        for nonsense in ["0", "-1", "-0.0", "inf", "NaN", "", "2,50"] {
+            assert!(money(nonsense).is_err(), "{nonsense}");
+        }
+    }
+
+    #[test]
+    fn the_folder_of_an_agent_does_not_depend_on_ours() {
+        assert_eq!(absolute("/work"), Ok("/work".to_owned()));
+        for relative in ["", "work", "./work", "~/work"] {
+            assert!(absolute(relative).is_err(), "{relative}");
+        }
+    }
+
+    #[test]
+    fn the_options_of_a_machine_are_the_ones_asked_for() {
+        let parse = |extra: &[&str]| -> Result<MachineArgs, clap::Error> {
+            let fixed = ["mitosis", "boot", "--kernel", "k", "--init", "i"];
+            let cli = Cli::try_parse_from(fixed.iter().chain(extra))?;
+            match cli.command {
+                Command::Boot { machine } => Ok(machine),
+                other => panic!("{other:?}"),
+            }
+        };
+        let args = parse(&["--memory", "64", "--timeout", "9"]).unwrap();
+        assert_eq!(args.linux.memory_size(), 64 << 20);
+        assert_eq!(args.limit(), Some(Duration::from_secs(9)));
+        assert!(args.linux.command_line().ends_with(" quiet"));
+        let args = parse(&["--verbose"]).unwrap();
+        assert_eq!(args.limit(), None);
+        assert!(!args.linux.command_line().contains("quiet"));
+        for nonsense in [
+            ["--memory", "31"],
+            ["--memory", "3073"],
+            ["--cpus", "0"],
+            ["--cpus", "17"],
+        ] {
+            assert!(parse(&nonsense).is_err(), "{nonsense:?}");
+        }
+    }
+}

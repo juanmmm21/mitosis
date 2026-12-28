@@ -230,6 +230,21 @@ mod tests {
         assert_eq!(window(&long, 3, 10).unwrap(), "last\n");
     }
 
+    #[test]
+    fn exactly_the_limit_is_not_too_much() {
+        let mut bounded = Bounded::new(5);
+        bounded.write_all(b"abc").unwrap();
+        bounded.write_all(b"de").unwrap();
+        assert!(!bounded.overflowed);
+        assert!(bounded.write_all(b"f").is_err());
+        assert!(bounded.overflowed);
+        assert_eq!(bounded.data, b"abcde");
+
+        let line = [&[b'x'; MAX_TEXT - 1][..], b"\n"].concat();
+        let text = window(&line, 1, 10).unwrap();
+        assert!(text.as_bytes() == line);
+    }
+
     proptest! {
         #[test]
         fn what_the_guest_sends_never_breaks_the_limits(
