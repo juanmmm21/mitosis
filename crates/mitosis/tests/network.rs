@@ -103,6 +103,18 @@ fn the_network_is_closed_and_says_so_at_once() {
     assert_eq!(received.kind(), ErrorKind::WouldBlock);
 }
 
+/// Se atienden pocas a la vez: si alguna no devolviera su sitio, la red acabaría muda.
+#[test]
+#[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
+fn there_is_always_a_turn_for_the_next_one() {
+    let supervisor = reaching(|mut stream| stream.write_all(b"x").unwrap());
+    let machine = boot_with(&supervisor);
+    let calls = "for call in $(seq 50); do
+             timeout 5 bash -c 'read -r -N 1 -u 3 answer 3<>/dev/tcp/203.0.113.7/80; echo -n $answer' || exit
+         done";
+    assert_eq!(shell(&machine, calls), "x".repeat(50));
+}
+
 #[test]
 #[ignore = "needs /dev/kvm, a kernel, the agent and a base image"]
 fn traffic_does_not_stop_a_machine_from_freezing() {

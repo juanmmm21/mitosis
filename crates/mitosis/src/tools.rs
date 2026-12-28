@@ -376,6 +376,19 @@ mod tests {
         );
     }
 
+    /// El modelo nunca ve los retornos de carro: si manda uno, es que sabe que están.
+    #[test]
+    fn line_endings_stay_as_they_were() {
+        for (before, old, new, after) in [
+            ("a\r\nb\r\n", "a\nb", "a\nc", "a\r\nc\r\n"),
+            ("a\r\nb\r\n", "a\r\nb", "c", "c\r\n"),
+            ("a\nb\n", "a\nb", "a\nc", "a\nc\n"),
+        ] {
+            let result = replace(before, &edit(old, new, false));
+            assert_eq!(result, Ok((after.to_owned(), 1)), "{before:?}");
+        }
+    }
+
     #[test]
     fn paths_start_from_the_directory() {
         let nowhere = || Err("closed".to_owned());
