@@ -224,6 +224,7 @@ mod tests {
     use super::*;
     use crate::wire::{MAX_MESSAGE, read_message, write_message};
     use proptest::prelude::*;
+    use std::io::{self, ErrorKind, Read};
 
     fn bytes() -> impl Strategy<Value = Vec<u8>> {
         prop::collection::vec(any::<u8>(), 0..40)
@@ -285,6 +286,45 @@ mod tests {
         assert!(matches!(result, Err(ProtocolError::TooLarge(_))));
         let large = ToGuest::Input(vec![0; MAX_MESSAGE + 1]);
         assert!(write_message(&mut Vec::new(), &large).is_err());
+    }
+
+    #[test]
+    fn the_largest_message_goes_through() {
+        let largest = ToGuest::Input(vec![7; MAX_MESSAGE]);
+        let mut raw = Vec::new();
+        write_message(&mut raw, &largest).unwrap();
+        let read = read_message(&mut &raw[..]).unwrap();
+        assert!(read == Some(largest));
+    }
+
+    #[test]
+    fn only_a_signal_is_worth_reading_again() {
+        struct Cut<'a>(Option<ErrorKind>, &'a [u8]);
+        impl Read for Cut<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                match self.0.take() {
+                    Some(kind) => Err(kind.into()),
+                    None => self.1.read(buffer),
+                }
+            }
+        }
+        let mut raw = Vec::new();
+        write_message(&mut raw, &ToGuest::InputEnd).unwrap();
+        let read = read_message(&mut Cut(Some(ErrorKind::Interrupted), &raw)).unwrap();
+        assert_eq!(read, Some(ToGuest::InputEnd));
+        let result = read_message::<ToGuest>(&mut Cut(Some(ErrorKind::ConnectionReset), &raw));
+        assert!(matches!(result, Err(ProtocolError::Io(_))));
+    }
+
+    #[test]
+    fn the_entropy_of_a_clone_is_not_printed() {
+        let renewal = Renewal {
+            entropy: [213; ENTROPY_SIZE],
+            time: Duration::from_secs(5),
+        };
+        let printed = format!("{renewal:?}");
+        assert!(printed.contains("time: 5s"), "{printed}");
+        assert!(!printed.contains("213"), "{printed}");
     }
 
     #[test]

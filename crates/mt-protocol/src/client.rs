@@ -309,4 +309,67 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
+
+    #[test]
+    fn data_is_copied_until_the_agent_is_done() {
+        let replies = || {
+            vec![
+                FromGuest::Data(b"one ".to_vec()),
+                FromGuest::Data(b"two".to_vec()),
+                FromGuest::Done,
+            ]
+        };
+        let (client, handle) = agent(1, replies());
+        let mut copied = Vec::new();
+        assert_eq!(client.read_file(b"/x", &mut copied).unwrap(), 7);
+        assert_eq!(copied, b"one two");
+        let path = b"/x".to_vec();
+        assert_eq!(handle.join().unwrap(), [ToGuest::ReadFile { path }]);
+
+        let (client, handle) = agent(1, replies());
+        let mut found = Vec::new();
+        assert_eq!(client.search(Search::default(), &mut found).unwrap(), 7);
+        assert_eq!(found, b"one two");
+        assert_eq!(handle.join().unwrap(), [ToGuest::Search(Search::default())]);
+    }
+
+    /// Da lo que tiene tras una señal que corta la primera lectura.
+    struct Interrupted<'a>(Option<io::ErrorKind>, &'a [u8]);
+
+    impl Read for Interrupted<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            match self.0.take() {
+                Some(kind) => Err(kind.into()),
+                None => self.1.read(buffer),
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_is_sent_whole_even_if_a_signal_cuts_a_read() {
+        let (client, handle) = agent(3, vec![FromGuest::Done]);
+        let input = Interrupted(Some(io::ErrorKind::Interrupted), b"text");
+        client.write_file(b"/x", Some(0o600), input).unwrap();
+        let request = ToGuest::WriteFile {
+            path: b"/x".to_vec(),
+            mode: Some(0o600),
+        };
+        assert_eq!(
+            handle.join().unwrap(),
+            [request, ToGuest::Input(b"text".to_vec()), ToGuest::InputEnd]
+        );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_taken_as_sent() {
+        let (client, handle) = agent(1, Vec::new());
+        let input = Interrupted(Some(io::ErrorKind::PermissionDenied), b"text");
+        match client.write_file(b"/x", None, input) {
+            Err(ClientError::Local(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            }
+            other => panic!("{other:?}"),
+        }
+        handle.join().unwrap();
+    }
 }
