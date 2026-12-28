@@ -215,6 +215,10 @@ mod tests {
     use super::*;
     use crate::testing::{Driver, Ram};
     use proptest::prelude::*;
+    use rustix::net::sockopt::set_socket_linger;
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsFd;
+    use std::time::Duration;
 
     const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 1);
     const TX_BUFFER: u64 = 0x4000;
@@ -345,6 +349,41 @@ mod tests {
         let (interrupt, interest) = guest.device.service(&mut guest.queues, &guest.ram).unwrap();
         assert!(!interrupt);
         assert!(interest.is_idle());
+    }
+
+    #[test]
+    fn a_connection_that_breaks_is_cut_and_forgotten() {
+        let (line, switchboard) = Line::new().unwrap();
+        let mut guest = Guest::new();
+        guest.device = Net::new(GATEWAY, Some(line)).unwrap();
+        let request = gateway::tests::tcp(7, 0, segment::SYN, b"");
+        let len = (HEADER_SIZE + request.len()) as u32;
+        let address = TX_BUFFER + HEADER_SIZE as u64;
+        guest.ram.write(address, &request).unwrap();
+        guest.send(len).unwrap();
+        let call = switchboard.next_call().unwrap().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let outside = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (theirs, _) = listener.accept().unwrap();
+        switchboard.connected(&call, Some(theirs.as_fd())).unwrap();
+        drop(theirs);
+        guest.offer(FULL_BUFFER).unwrap();
+        assert!(guest.rx.take_used(&guest.ram).is_some(), "it is answered");
+        let sequence_at = RX_BUFFER + (HEADER_SIZE + 14 + 20 + 4) as u64;
+        let sequence = guest.ram.bytes(sequence_at, 4);
+        let next = u32::from_be_bytes(*sequence.first_chunk().unwrap()).wrapping_add(1);
+        let greeting = gateway::tests::tcp(8, next, segment::ACK, b"");
+        guest.ram.write(address, &greeting).unwrap();
+        guest.send(len).unwrap();
+
+        // Al soltarlo así, fuera se corta en vez de despedirse.
+        set_socket_linger(&outside, Some(Duration::ZERO)).unwrap();
+        drop(outside);
+        guest.offer(FULL_BUFFER).unwrap();
+        guest.service().unwrap();
+        assert_eq!(guest.rx.take_used(&guest.ram), Some(len), "it is told");
+        let (_, interest) = guest.device.service(&mut guest.queues, &guest.ram).unwrap();
+        assert!(interest.is_idle(), "nothing is left of it");
     }
 
     #[test]

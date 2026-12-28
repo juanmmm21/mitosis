@@ -218,7 +218,7 @@ pub(super) mod tests {
         (packet.source, packet.body.to_vec())
     }
 
-    fn tcp(sequence: u32, acknowledged: u32, flags: u8, data: &[u8]) -> Vec<u8> {
+    pub fn tcp(sequence: u32, acknowledged: u32, flags: u8, data: &[u8]) -> Vec<u8> {
         let mut segment = vec![0x9c, 0x40, 0, 80];
         segment.extend(sequence.to_be_bytes());
         segment.extend(acknowledged.to_be_bytes());

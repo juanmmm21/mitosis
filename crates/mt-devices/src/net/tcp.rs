@@ -764,6 +764,53 @@ mod tests {
     }
 
     #[test]
+    fn a_quiet_connection_waits_without_a_deadline() {
+        let mut bench = Bench::new();
+        let (mut outside, _) = bench.open();
+        let interest = |bench: &Bench| {
+            let mut interest = Interest::default();
+            bench.tcp.watch(&mut interest);
+            interest
+        };
+        assert!(!interest(&bench).is_due().unwrap());
+        bench.now += Duration::from_secs(3600);
+        assert!(bench.round().is_empty(), "nobody has to be asked anything");
+        outside.write_all(b"hi").unwrap();
+        assert!(interest(&bench).is_due().unwrap());
+    }
+
+    #[test]
+    fn what_does_not_fit_outside_waits_for_room() {
+        let mut bench = Bench::new();
+        let (mut outside, next) = bench.open();
+        outside.set_nonblocking(true).unwrap();
+        let mut sequence = OPENED;
+        // Hasta que ya no se entrega nada fuera.
+        while bench.tcp.connections[&FLOW].to_host.is_empty() {
+            bench.send(sequence, next, ACK, &[7; 1400]);
+            sequence = sequence.wrapping_add(1400);
+            bench.round();
+        }
+        let is_due = |bench: &Bench| {
+            let mut interest = Interest::default();
+            bench.tcp.watch(&mut interest);
+            interest.is_due().unwrap()
+        };
+        assert!(!is_due(&bench));
+        while outside.read(&mut [0; 0x1_0000]).is_ok() {}
+        assert!(is_due(&bench), "there is room now");
+    }
+
+    #[test]
+    fn only_a_clean_greeting_opens() {
+        let mut bench = Bench::new();
+        for flags in [SYN | ACK, SYN | RST, SYN | FIN, ACK, FIN] {
+            assert!(!bench.receive(&segment(FLOW, 7, 0, flags, b"")));
+            assert!(bench.is_empty(), "{flags:#x}");
+        }
+    }
+
+    #[test]
     fn a_no_from_outside_cuts_the_call() {
         let mut bench = Bench::new();
         bench.send(GUEST_START, 0, SYN, b"");
