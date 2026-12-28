@@ -46,6 +46,8 @@ jobs:
         with:
           path: images/vmlinux
           key: vmlinux-${{ hashFiles('guest/kernel/**') }}
+      # Toca uno distinto cada vez, y KVM no falla igual en Intel que en AMD.
+      - run: grep -m1 'model name' /proc/cpuinfo
       # El runner trae KVM, pero solo para root.
       - run: sudo chmod 666 /dev/kvm
       # Los topes de cada familia los pone el systemd del usuario, que aquí no arranca solo.
