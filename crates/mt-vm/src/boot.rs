@@ -382,6 +382,19 @@ mod tests {
     }
 
     #[test]
+    fn cpuid_says_it_is_a_virtual_machine_and_what_is_shared() {
+        const THIRD_LEVEL: u32 = 3 << 5;
+        let host = [entry(1, 0), entry(0x8000_001d, THIRD_LEVEL)];
+        let cpuid = cpuid_for(host.to_vec(), 0, 4);
+        // Que hay un hipervisor y que el temporizador admite plazos.
+        assert_eq!(find(&cpuid, 1, 0).ecx, 1 << 31 | 1 << 24);
+        assert_eq!(find(&cpuid, 0x8000_001d, 0).eax, THIRD_LEVEL | 3 << 14);
+        // Nivel y clase: hilos, 1; núcleos, 2.
+        assert_eq!(find(&cpuid, 0xb, 0).ecx, 1 << 8);
+        assert_eq!(find(&cpuid, 0xb, 1).ecx, 2 << 8 | 1);
+    }
+
+    #[test]
     fn cpuid_tells_the_cores_of_one_processor_apart() {
         const SECOND_LEVEL: u32 = 2 << 5;
         const THIRD_LEVEL: u32 = 3 << 5;
