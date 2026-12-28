@@ -180,6 +180,15 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_endian = "little")]
+    fn requests_have_the_shape_of_the_kernel() {
+        // Largo, clase, indicadores (petición, con respuesta y lo añadido), secuencia, puerto y contenido.
+        let expected = [19, 0, 0, 0, 20, 0, 5, 4, 0, 0, 0, 0, 0, 0, 0, 0, 7, 8, 9];
+        assert_eq!(message(KIND_NEW_ADDRESS, FLAG_CREATE, &[7, 8, 9]), expected);
+        assert_eq!(attribute(5, [10, 0, 2, 1]), [8, 0, 5, 0, 10, 0, 2, 1]);
+    }
+
+    #[test]
     fn the_answer_of_the_kernel_is_understood() {
         let reply = |kind: u16, code: i32| {
             let mut reply = message(kind, 0, &code.to_ne_bytes());

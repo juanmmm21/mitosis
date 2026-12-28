@@ -230,6 +230,11 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, contents).unwrap();
         }
+        // Enorme, aunque por el principio parezca texto.
+        let huge = root.join("huge.rs");
+        fs::write(&huge, "fn hidden() {}\n".repeat(1000)).unwrap();
+        let huge = File::options().write(true).open(huge).unwrap();
+        huge.set_len(MAX_FILE + 1).unwrap();
         // Sin esto, un enlace a la propia carpeta sería dar vueltas para siempre.
         std::os::unix::fs::symlink(root, root.join("loop")).unwrap();
 
@@ -278,7 +283,11 @@ mod tests {
             name: String::new(),
         };
         let result = search(&theirs, &request);
-        assert!(matches!(result, Err(RequestError::Connection(_))));
+        let Err(RequestError::Connection(ProtocolError::Io(error))) = result else {
+            panic!("{result:?}")
+        };
+        // Antes de mirar nada, y no al ir a contar lo encontrado.
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
     }
 
     #[test]

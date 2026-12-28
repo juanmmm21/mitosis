@@ -439,11 +439,61 @@ mod tests {
                 environment: vec![b"nonsense".to_vec()],
                 ..shell("true")
             },
+            Command {
+                environment: vec![b"=nameless".to_vec()],
+                ..shell("true")
+            },
         ] {
             assert!(matches!(
                 execute(command, None),
                 Err(ClientError::Refused(_))
             ));
         }
+    }
+
+    #[test]
+    fn what_is_left_behind_is_told_up_to_a_limit() {
+        let left = |total: usize| {
+            let mut told = Vec::new();
+            let pipe = io::repeat(7).take(total as u64);
+            leftover(&mut Some(pipe), &mut told, FromGuest::Stdout).unwrap();
+            let mut told = &told[..];
+            let mut count = 0;
+            while let Some(message) = read_message(&mut told).unwrap() {
+                let FromGuest::Stdout(data) = message else {
+                    panic!("{message:?}")
+                };
+                count += data.len();
+            }
+            count
+        };
+        assert_eq!(left(0), 0);
+        assert_eq!(left(300_000), 300_000);
+        assert_eq!(left(10 << 20), 1 << 20, "somebody may write without end");
+    }
+
+    #[test]
+    fn input_waits_for_room_and_ends_with_its_reader() {
+        let mut child = std::process::Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pipe = child.stdin.take().unwrap();
+        ioctl_fionbio(&pipe, true).unwrap();
+        let mut input = Input {
+            pipe: Some(pipe),
+            pending: vec![7; 8 << 20],
+            ended: true,
+        };
+        // Nadie recoge lo que dice `cat`, así que acaba por no leer más.
+        for _ in 0..200 {
+            input.flush().unwrap();
+        }
+        assert!(!input.pending.is_empty() && input.pipe.is_some());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        input.flush().unwrap();
+        assert!(input.pending.is_empty() && input.pipe.is_none());
     }
 }
