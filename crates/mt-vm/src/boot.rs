@@ -42,6 +42,14 @@ pub(crate) fn check_memory(size: u64) -> Result<()> {
     Ok(())
 }
 
+/// Linux la lee hasta el primer cero, que también tiene que caber.
+fn check_command_line(text: &str) -> Result<()> {
+    if text.len() >= COMMAND_LINE_MAX || text.contains('\0') {
+        return Err(Error::CommandLine(COMMAND_LINE_MAX));
+    }
+    Ok(())
+}
+
 const PRESENT_WRITABLE: u64 = 0b11;
 const LARGE_PAGE: u64 = 1 << 7;
 const IDENTITY_GIB: u64 = 4;
@@ -70,9 +78,7 @@ pub(crate) fn prepare_linux(
     let loaded = elf::load(kernel, memory, HIGH_MEMORY)?;
     let initramfs_address = place_initramfs(memory, &loaded, initramfs)?;
 
-    if command_line.len() >= COMMAND_LINE_MAX || command_line.contains('\0') {
-        return Err(Error::CommandLine(COMMAND_LINE_MAX));
-    }
+    check_command_line(command_line)?;
     memory.write(COMMAND_LINE, command_line.as_bytes())?;
     memory.write(COMMAND_LINE + command_line.len() as u64, &[0])?;
 
@@ -290,6 +296,55 @@ mod tests {
             (HIGH_MEMORY, (256 << 20) - HIGH_MEMORY)
         );
         assert_eq!(&page[0x21c..0x220], &1234u32.to_le_bytes());
+    }
+
+    #[test]
+    fn zero_page_says_where_everything_is() {
+        let page = zero_page(256 << 20, 0x0f00_0000, 1234);
+        let u32_at = |offset: usize| u32::from_le_bytes(*page[offset..].first_chunk().unwrap());
+        assert_eq!(page[0x1fe..0x200], [0x55, 0xaa]);
+        assert_eq!(page[0x202..0x206], *b"HdrS");
+        assert_eq!(u32_at(0x218), 0x0f00_0000);
+        assert_eq!(u32_at(0x228), 0x2_0000);
+        assert_eq!(u32_at(0x238), 2047);
+        assert_eq!((u32_at(0x2e0), u32_at(0x2f4)), (1, 1), "usable");
+    }
+
+    #[test]
+    fn memory_leaves_room_for_the_devices() {
+        const GIB: u64 = 1 << 30;
+        for size in [HIGH_MEMORY + PAGE_SIZE, 512 << 20, 3 * GIB] {
+            assert!(check_memory(size).is_ok(), "{size}");
+        }
+        for size in [0, HIGH_MEMORY, 3 * GIB + 1, 3 * GIB + PAGE_SIZE, u64::MAX] {
+            assert!(check_memory(size).is_err(), "{size}");
+        }
+    }
+
+    #[test]
+    fn the_command_line_ends_where_it_seems_to() {
+        assert!(check_command_line(&"x".repeat(2047)).is_ok());
+        assert!(check_command_line(&"x".repeat(2048)).is_err());
+        assert!(check_command_line("quiet\0panic=1").is_err());
+    }
+
+    #[test]
+    fn the_initramfs_goes_last_without_touching_the_kernel() {
+        let memory = GuestMemory::new(16 * PAGE_SIZE).unwrap();
+        let place = |end: u64, contents: &[u8]| {
+            let kernel = LoadedKernel { entry: 0, end };
+            place_initramfs(&memory, &kernel, contents).ok()
+        };
+        let mut contents = vec![7; PAGE_SIZE as usize + 1];
+        contents[PAGE_SIZE as usize] = 9;
+        // Ocupa dos páginas, aunque de la última solo un byte.
+        let start = 14 * PAGE_SIZE;
+        assert_eq!(place(start, &contents), Some(start));
+        let mut copied = vec![0; contents.len()];
+        memory.read(start, &mut copied).unwrap();
+        assert!(copied == contents);
+        assert_eq!(place(start + 1, &contents), None);
+        assert_eq!(place(0, &vec![0; 16 * PAGE_SIZE as usize + 1]), None);
     }
 
     fn entry(function: u32, value: u32) -> CpuidEntry {
