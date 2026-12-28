@@ -191,6 +191,15 @@ mod tests {
     }
 
     #[test]
+    fn without_loopback_the_other_side_is_always_there() {
+        let mut serial = Serial::new(Vec::new());
+        for control in [0, 0x01, 0x0f] {
+            serial.write(MODEM_CONTROL, control).unwrap();
+            assert_eq!(serial.read(MODEM_STATUS), MSR_CONNECTED);
+        }
+    }
+
+    #[test]
     fn each_looped_signal_comes_back_on_its_own_line() {
         let mut serial = Serial::new(Vec::new());
         for (output, input) in [(0, 0), (1, 0x20), (2, 0x10), (4, 0x40), (8, 0x80)] {

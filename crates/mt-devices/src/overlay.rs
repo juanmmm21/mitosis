@@ -365,6 +365,21 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_write_keeps_the_rest_of_its_block() {
+        for offset in [0, BLOCK_SIZE, 2 * BLOCK_SIZE] {
+            for (inside, len) in [(0, 1), (100, 1), (BLOCK_SIZE - 1, 1), (1, 4095)] {
+                let mut expected = vec![7; 3 * BLOCK_SIZE as usize];
+                let mut disk = disk_with(&expected);
+                let start = offset + inside;
+                disk.write_at(start, &vec![1; len]).unwrap();
+                expected[start as usize..][..len].fill(1);
+                assert!(contents(&disk) == expected, "{len} bytes at {start}");
+                assert_eq!(disk.unsaved, BLOCK_SIZE);
+            }
+        }
+    }
+
+    #[test]
     fn a_layer_without_changes_is_not_kept() {
         let mut disk = disk_with(&[7; 8192]);
         for _ in 0..3 {

@@ -1073,6 +1073,67 @@ mod tests {
         assert!(guest.device.resets.is_empty());
     }
 
+    /// Cambia el sitio que ofrece el invitado por `count` búferes de `len` bytes.
+    fn offer(guest: &mut Guest, count: usize, len: u32) {
+        guest.rx = Driver::new(&guest.ram, 0x4000, 128);
+        for _ in 0..count {
+            guest.rx.add(&guest.ram, &[], &[(RX_BUFFERS, len)]);
+        }
+        guest.queues[0] = guest.rx.device_queue(&guest.ram);
+    }
+
+    #[test]
+    fn a_round_that_ends_early_asks_for_another() {
+        let refusal = from_agent(OP_RESET, 9, 0);
+        let mut guest = Guest::new();
+        offer(&mut guest, 100, RX_BUFFER);
+        guest.device.resets.extend([refusal; 100]);
+        guest.service();
+        assert_eq!(guest.device.resets.len(), 100 - PACKETS_PER_ROUND);
+        assert!(guest.interest.is_due().unwrap(), "there is more to send");
+        guest.service();
+        assert!(guest.device.resets.is_empty());
+        assert!(!guest.interest.is_due().unwrap());
+
+        // Al empezar no se podía atender al invitado; al acabar, sí.
+        offer(&mut guest, 1, RX_BUFFER);
+        guest.device.resets.extend([refusal; MAX_RESETS]);
+        guest.post(from_agent(OP_DATA, 9, 0), b"");
+        guest.service();
+        assert!(guest.interest.is_due().unwrap(), "there is more to receive");
+    }
+
+    #[test]
+    fn what_the_guest_has_no_room_for_wakes_nobody() {
+        let mut guest = Guest::new();
+        guest.announce();
+        let (mut host, _port) = guest.connected();
+        offer(&mut guest, 0, 0);
+        host.write_all(b"ping").unwrap();
+        guest.service();
+        assert!(!guest.interest.is_due().unwrap(), "no buffers");
+
+        // Y con búferes, pero sin que el programa de dentro lea lo que ya tiene.
+        let mut guest = Guest::new();
+        guest.announce();
+        let (mut host, _port) = guest.connected();
+        host.write_all(&[7; 10_001]).unwrap();
+        let received: usize = guest.receive().iter().map(|(_, data)| data.len()).sum();
+        assert_eq!(received, 10_000);
+        guest.service();
+        assert!(!guest.interest.is_due().unwrap(), "no credit");
+    }
+
+    #[test]
+    fn a_buffer_where_no_data_fits_is_an_error() {
+        for (len, fits) in [(HEADER_SIZE as u32, false), (HEADER_SIZE as u32 + 1, true)] {
+            let mut guest = Guest::new();
+            offer(&mut guest, 1, len);
+            let result = guest.device.service(&mut guest.queues, &guest.ram);
+            assert_eq!(result.is_ok(), fits, "{len}");
+        }
+    }
+
     #[test]
     fn a_notice_wakes_its_thread_and_nothing_else() {
         let mut guest = Guest::new();
